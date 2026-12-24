@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SciSpace Research Collector</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-mark" aria-hidden="true">SC</div>
+    <div class="brand-copy">
+      <h1>SciSpace Collector</h1>
+      <p>Local research database</p>
+    </div>
+    <span id="connectionBadge" class="badge badge-muted">Checking tab…</span>
+  </header>
+
+  <nav class="tabs" aria-label="Collector sections">
+    <button class="tab-button active" data-tab="collect" type="button">Collect</button>
+    <button class="tab-button" data-tab="columns" type="button">22 Columns</button>
+    <button class="tab-button" data-tab="database" type="button">Database</button>
+  </nav>
+
+  <main>
+    <section id="tab-collect" class="tab-panel active">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">01 / VECTOR SEARCH</p>
+          <h2>Collect search results</h2>
+        </div>
+        <span class="step-tag">Sequential</span>
+      </div>
+      <label class="field-label" for="searchQuery">Research query</label>
+      <textarea id="searchQuery" rows="4" placeholder="Enter the same query you use in SciSpace search…">How does the Segment Anything Model 3 improve segmentation accuracy compared to its predecessors?</textarea>
+
+      <div class="field-grid two-col">
+        <div>
+          <label class="field-label" for="pageStart">First page</label>
+          <input id="pageStart" type="number" min="1" max="10" value="1">
+        </div>
+        <div>
+          <label class="field-label" for="pageEnd">Last page</label>
+          <input id="pageEnd" type="number" min="1" max="10" value="10">
+        </div>
+      </div>
+
+      <div class="field-grid two-col">
+        <div>
+          <label class="field-label" for="searchLanguage">Language</label>
+          <select id="searchLanguage">
+            <option value="en" selected>English (en)</option>
+            <option value="id">Indonesian (id)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="searchDelay">Delay between requests</label>
+          <div class="input-suffix"><input id="searchDelay" type="number" min="2000" step="500" value="2000"><span>ms</span></div>
+        </div>
+      </div>
+
+      <div class="notice notice-info">
+        <strong>Rate limit safeguard</strong>
+        <span>Pages are requested one at a time. The delay cannot be set below 2,000 ms.</span>
+      </div>
+
+      <div class="button-row">
+        <button id="startCrawl" class="button button-primary" type="button">Start page crawl</button>
+        <button id="stopTask" class="button button-danger" type="button" disabled>Stop</button>
+      </div>
+
+      <div class="progress-card">
+        <div class="progress-topline"><span id="crawlStatus">Ready to collect.</span><strong id="crawlProgressText">0 / 10</strong></div>
+        <progress id="crawlProgress" value="0" max="10"></progress>
+        <div id="crawlDetail" class="muted small">Papers and authors will be saved after each page.</div>
+      </div>
+    </section>
+
+    <section id="tab-columns" class="tab-panel">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">02 / GENERIC COLUMNS</p>
+          <h2>Retrieve paper analysis</h2>
+        </div>
+        <span class="step-tag">Bulk first</span>
+      </div>
+      <div class="notice notice-info compact-notice">
+        Column results are associated with both the paper ID and this search term. Use the same term as the vector search when appropriate.
+      </div>
+
+      <label class="field-label" for="columnSearchTerm">Column search term</label>
+      <textarea id="columnSearchTerm" rows="3" placeholder="Search term sent to SciSpace's generic-column API"></textarea>
+
+      <div class="field-grid two-col">
+        <div>
+          <label class="field-label" for="batchSize">Bulk batch size</label>
+          <input id="batchSize" type="number" min="1" max="50" value="20">
+        </div>
+        <div>
+          <label class="field-label" for="columnDelay">Delay between requests</label>
+          <div class="input-suffix"><input id="columnDelay" type="number" min="2000" step="500" value="2000"><span>ms</span></div>
+        </div>
+      </div>
+
+      <div class="column-list-header">
+        <div>
+          <span class="field-label">Columns to retrieve</span>
+          <span id="columnSelectionCount" class="muted small">22 selected</span>
+        </div>
+        <div class="inline-actions">
+          <button id="selectAllColumns" class="text-button" type="button">All</button>
+          <span class="muted">/</span>
+          <button id="selectNoColumns" class="text-button" type="button">None</button>
+        </div>
+      </div>
+      <div id="columnChecklist" class="column-checklist"></div>
+
+      <button id="fetchColumns" class="button button-primary button-full" type="button">Fetch selected columns</button>
+      <div class="progress-card">
+        <div class="progress-topline"><span id="columnStatus">Ready to retrieve columns.</span><strong id="columnProgressText">0%</strong></div>
+        <progress id="columnProgress" value="0" max="100"></progress>
+        <div id="columnDetail" class="muted small">Uses /bulk-data first; missing paper IDs are retried individually.</div>
+      </div>
+      <p class="small muted footnote">The column API is called sequentially. A missing value is not treated as a successful result.</p>
+    </section>
+
+    <section id="tab-database" class="tab-panel">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">03 / LOCAL STORAGE</p>
+          <h2>Database & backup</h2>
+        </div>
+        <span class="step-tag">IndexedDB</span>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card"><span>Papers</span><strong id="countPapers">—</strong></div>
+        <div class="stat-card"><span>Authors</span><strong id="countAuthors">—</strong></div>
+        <div class="stat-card"><span>Search runs</span><strong id="countRuns">—</strong></div>
+        <div class="stat-card"><span>Column values</span><strong id="countColumns">—</strong></div>
+      </div>
+
+      <div class="subsection-heading">
+        <h3>Recent search runs</h3>
+        <button id="refreshDatabase" class="text-button" type="button">Refresh</button>
+      </div>
+      <div id="recentRuns" class="recent-runs"><p class="muted small">No searches recorded yet.</p></div>
+
+      <div class="subsection-heading separated">
+        <h3>Backup and restore</h3>
+      </div>
+      <p class="muted small">Export creates one JSON snapshot containing every IndexedDB store, including original vector-search responses and generic-column values.</p>
+      <button id="exportBackup" class="button button-secondary button-full" type="button">Export database JSON</button>
+
+      <label class="field-label import-label" for="importFile">Import database JSON</label>
+      <input id="importFile" type="file" accept="application/json,.json">
+      <label class="checkbox-line"><input id="replaceOnImport" type="checkbox"><span>Replace existing local data (otherwise merge records)</span></label>
+      <button id="importBackup" class="button button-secondary button-full" type="button" disabled>Import selected backup</button>
+
+      <div class="danger-zone">
+        <div>
+          <strong>Clear local database</strong>
+          <p class="muted small">This deletes all locally collected records. Export a backup first.</p>
+        </div>
+        <button id="clearDatabase" class="button button-danger-outline" type="button">Clear</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <span>Data stays in this browser profile.</span>
+    <span id="dbStatus">Opening IndexedDB…</span>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="db.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

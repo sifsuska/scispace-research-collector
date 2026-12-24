@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "SciSpace Research Collector",
+  "version": "1.0.0",
+  "description": "Collect SciSpace vector-search results and generic paper columns into a local IndexedDB database.",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "sidePanel",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://scispace.com/*",
+    "https://*.scispace.com/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://scispace.com/*",
+        "https://*.scispace.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open SciSpace Research Collector"
+  }
+}
