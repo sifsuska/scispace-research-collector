@@ -74,7 +74,7 @@ The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `ve
 
 | Store | Primary key | Notes |
 |---|---|---|
-| `papers` | `unique_id` | Normalized paper fields plus `raw_json`; numeric SciSpace `id` and `full_slug` are kept |
+| `papers` | `unique_id` | Normalized paper fields plus `raw_json`; numeric SciSpace `id`, `full_slug`, and `scispace_url` (`https://scispace.com/papers/<full_slug>`) are kept |
 | `authors` | `id` | `unique_id:author_index`, with paper reference |
 | `searchRuns` | `id` | Deterministic query key (`q_…`); query, page range, status, timestamps, `run_count`, paper IDs, `last_delta` |
 | `searchResults` | `id` | Search run, page, result position, paper ID |

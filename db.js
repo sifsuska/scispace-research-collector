@@ -574,6 +574,7 @@
         unique_id: uniqueId,
         title: item.title ?? null,
         full_slug: item.full_slug ?? null,
+        scispace_url: item.full_slug ? `https://scispace.com/papers/${item.full_slug}` : (item.paper_url ?? null),
         paper_url: item.paper_url ?? null,
         doi: item.doi ?? null,
         date: item.date ?? null,
