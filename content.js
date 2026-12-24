@@ -4,7 +4,8 @@
   const ALLOWED_PATHS = new Set([
     "/api/vector-search",
     "/api/paper-info/columns/bulk-data",
-    "/api/paper-info/columns/data"
+    "/api/paper-info/columns/data",
+    "/api/paper-info/global-insights"
   ]);
   const activeControllers = new Map();
 

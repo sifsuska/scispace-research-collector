@@ -28,6 +28,7 @@
 
   const BULK_COLUMNS_ENDPOINT = "/api/paper-info/columns/bulk-data";
   const COLUMN_DATA_ENDPOINT = "/api/paper-info/columns/data";
+  const GLOBAL_INSIGHTS_ENDPOINT = "/api/paper-info/global-insights";
 
   const $ = selector => document.querySelector(selector);
   const $$ = selector => [...document.querySelectorAll(selector)];
@@ -49,6 +50,7 @@
   let coreBatchSupported = null;
   let coreEmptyBatchRuns = 0;
   let coreRequestCount = 0;
+  let insightRunning = false;
 
   class QueueStopError extends Error {
     constructor() {
@@ -96,6 +98,8 @@
     $("#stopTask").disabled = !value;
     $("#scanCoreQueue").disabled = value;
     $("#runCoreQueue").disabled = value || coreQueueRunning || !coreQueueHasPending();
+    $("#fetchInsight").disabled = value;
+    $("#fetchMissingInsights").disabled = value;
     $$(".run-rerun").forEach(button => { button.disabled = value; });
   }
 
@@ -153,6 +157,7 @@
     $("#crawlStatus").textContent = "Stopping after the current request…";
     $("#columnStatus").textContent = "Stopping after the current request…";
     if (coreQueueRunning) $("#queueStatus").textContent = "Stopping after the current request…";
+    if (insightRunning) $("#insightStatus").textContent = "Stopping after the current request…";
     const active = activeApiRequest;
     if (active) {
       try {
@@ -169,7 +174,7 @@
   function setTab(tabName) {
     $$(".tab-button").forEach(button => button.classList.toggle("active", button.dataset.tab === tabName));
     $$(".tab-panel").forEach(panel => panel.classList.toggle("active", panel.id === `tab-${tabName}`));
-    if (tabName === "database") void refreshDatabase();
+    if (tabName === "database" || tabName === "insights") void refreshDatabase();
   }
 
   function renderColumnChecklist() {
@@ -1132,6 +1137,279 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Global insight (top 5 papers per run)
+  // ---------------------------------------------------------------------------
+
+  function insightCitationUrl(citation) {
+    const slug = citation?.full_slug;
+    if (typeof slug === "string" && /^[A-Za-z0-9._-]+$/.test(slug)) return `https://scispace.com/papers/${slug}`;
+    return null;
+  }
+
+  function formatInsightText(text, citations) {
+    const escaped = escapeHtml(text ?? "");
+    return escaped.replace(/\[\^(\d+)\]/g, (match, number) => {
+      const url = insightCitationUrl(citations?.[number]);
+      return url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${match}</a>` : match;
+    });
+  }
+
+  function applyInsightRunSelection() {
+    const run = runsCache.find(item => item.id === $("#insightRunSelect").value) || null;
+    $("#insightQuery").value = run?.query ?? "";
+  }
+
+  function renderInsightRunOptions(runs) {
+    const select = $("#insightRunSelect");
+    if (!runs.length) {
+      select.innerHTML = '<option value="">No search run yet — collect a query first</option>';
+      select.disabled = true;
+      applyInsightRunSelection();
+      return;
+    }
+    select.disabled = false;
+    const previous = select.value;
+    select.innerHTML = runs.map(run => `
+      <option value="${escapeHtml(run.id)}">${escapeHtml(shortQuery(run.query))} · ${Number(run.paper_count || 0)} papers</option>
+    `).join("");
+    select.value = runs.some(run => run.id === previous) ? previous : runs[0].id;
+    applyInsightRunSelection();
+  }
+
+  function renderInsightList(insights, paperById) {
+    const container = $("#insightList");
+    if (!insights.length) {
+      container.innerHTML = '<p class="muted small">No global insight stored yet.</p>';
+      return;
+    }
+    const sorted = [...insights].sort((a, b) => String(b.fetched_at || "").localeCompare(String(a.fetched_at || "")));
+    container.innerHTML = sorted.map(record => {
+      const citations = record.citations && typeof record.citations === "object" ? record.citations : {};
+      const numbers = Object.keys(citations).sort((a, b) => Number(a) - Number(b));
+      const citationLines = numbers.map(number => {
+        const citation = citations[number] || {};
+        const paper = citation.unique_id ? paperById.get(citation.unique_id) : null;
+        const title = paper?.title || citation.full_slug || citation.unique_id || "unknown paper";
+        const candidateUrl = insightCitationUrl(citation) || paper?.scispace_url || null;
+        const safeUrl = typeof candidateUrl === "string" && /^https:\/\/scispace\.com\//.test(candidateUrl) ? candidateUrl : null;
+        const label = `[^${number}] ${title}`;
+        const linked = safeUrl
+          ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener">${escapeHtml(label)}</a>`
+          : escapeHtml(label);
+        return `<span>${linked}${citation.unique_id ? ` · <code>${escapeHtml(citation.unique_id)}</code>` : ""}</span>`;
+      }).join("");
+      return `
+        <article class="insight-card">
+          <div class="run-query" title="${escapeHtml(record.query)}">${escapeHtml(record.query)}</div>
+          <div class="run-meta">
+            <span>${Array.isArray(record.paper_unique_ids) ? record.paper_unique_ids.length : 0} paper(s) requested · ${numbers.length} citation(s)</span>
+            <span>${escapeHtml(formatDate(record.fetched_at))}</span>
+          </div>
+          <div class="insight-text">${formatInsightText(record.global_insight, citations)}</div>
+          ${citationLines ? `<div class="insight-citations">${citationLines}</div>` : ""}
+        </article>
+      `;
+    }).join("");
+  }
+
+  async function refreshInsightPanel() {
+    try {
+      const [insights, runs] = await Promise.all([
+        SciSpaceDB.getAllFromStore("globalInsights"),
+        loadRuns()
+      ]);
+      renderInsightRunOptions(runs);
+      const citedIds = new Set();
+      insights.forEach(row => {
+        Object.values(row?.citations || {}).forEach(citation => {
+          if (citation?.unique_id) citedIds.add(citation.unique_id);
+        });
+      });
+      const papers = await SciSpaceDB.getPapersByIds([...citedIds]);
+      const paperById = new Map(papers.map(paper => [paper.unique_id, paper]));
+      renderInsightList(insights, paperById);
+      if (!insightRunning) {
+        const hasRuns = runs.some(run => Array.isArray(run.unique_ids) && run.unique_ids.length);
+        $("#fetchInsight").disabled = taskRunning || !hasRuns;
+        $("#fetchMissingInsights").disabled = taskRunning || !hasRuns;
+      }
+    } catch (error) {
+      $("#insightList").innerHTML = `<p class="muted small">Could not load global insights: ${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  // Busy responses (429, 5xx, no response) wait one minute and retry; any
+  // other error bubbles up so 4xx responses stop the batch.
+  async function insightPacedRequest(payload, delayMs, counter) {
+    for (;;) {
+      if (stopRequested) throw new QueueStopError();
+      if (counter.value > 0) await sleep(delayMs);
+      counter.value += 1;
+      try {
+        return await callSciSpaceApi(GLOBAL_INSIGHTS_ENDPOINT, payload);
+      } catch (error) {
+        if (stopRequested || /cancelled/i.test(error.message)) throw new QueueStopError();
+        const status = Number.isInteger(error.status) ? error.status : null;
+        if (!isBusyStatus(status)) throw error;
+        const label = status === null ? "no response" : `HTTP ${status}`;
+        $("#insightStatus").textContent = `SciSpace busy (${label}) — waiting 1 minute before retrying…`;
+        $("#insightDetail").textContent = "Press Stop to cancel; the request retries automatically after the wait.";
+        const continued = await sleepWhileRunning(CORE_BUSY_WAIT_MS);
+        if (!continued) throw new QueueStopError();
+        $("#insightStatus").textContent = "Resuming after the 1 minute wait…";
+      }
+    }
+  }
+
+  async function fetchGlobalInsightForRun(run, delayMs, counter) {
+    const runIds = Array.isArray(run.unique_ids) && run.unique_ids.length
+      ? run.unique_ids
+      : await SciSpaceDB.getUniqueIdsForRun(run.id);
+    const ids = runIds.slice(0, 5);
+    if (!ids.length) throw new Error("This run has no papers yet; collect its search results first.");
+
+    const papers = await SciSpaceDB.getPapersByIds(ids);
+    const slugById = new Map(papers.map(paper => [paper.unique_id, paper.full_slug || null]));
+    const entityFullSlugs = ids.map(uniqueId => slugById.get(uniqueId)).filter(Boolean);
+    if (!entityFullSlugs.length) {
+      throw new Error("None of the first five papers has a full_slug; re-run the search to store paper slugs.");
+    }
+
+    const payload = {
+      search_term: String(run.query || "").trim(),
+      entity_full_slugs: entityFullSlugs,
+      language: run.language || "en",
+      entity_type: "PAPER",
+      model_variant: run.model_variant || "V1",
+      settings: { citation_style: "apa", answer_format: "bulleted" }
+    };
+
+    $("#insightDetail").textContent = `Papers: ${entityFullSlugs.join(", ")}`;
+    const response = await insightPacedRequest(payload, delayMs, counter);
+    const record = SciSpaceDB.buildGlobalInsightRecord(run, { ids, entity_full_slugs: entityFullSlugs, response });
+    if (!record.global_insight) throw new Error("SciSpace returned no global_insight text.");
+    await SciSpaceDB.saveGlobalInsight(record);
+    return record;
+  }
+
+  async function fetchInsightSelected() {
+    if (taskRunning) return;
+    const runId = $("#insightRunSelect").value;
+    const run = runsCache.find(item => item.id === runId) || (runId ? await SciSpaceDB.getSearchRun(runId) : null);
+    if (!run) return showToast("Select a search run first.", true);
+
+    try {
+      await getActiveSciSpaceTab();
+    } catch (error) {
+      setBadge("SciSpace tab required", "error");
+      return showToast(error.message, true);
+    }
+
+    const delayMs = safeDelay($("#insightDelay"));
+    stopRequested = false;
+    insightRunning = true;
+    setTaskRunning(true);
+
+    $("#insightProgress").max = 1;
+    $("#insightProgress").value = 0;
+    $("#insightProgressText").textContent = "0 / 1";
+    $("#insightStatus").textContent = `Global insight: ${shortQuery(run.query, 48)}`;
+    $("#insightDetail").textContent = "Summarising the first five papers of this run.";
+
+    try {
+      const record = await fetchGlobalInsightForRun(run, delayMs, { value: 0 });
+      $("#insightProgress").value = 1;
+      $("#insightProgressText").textContent = "1 / 1";
+      $("#insightStatus").textContent = "Global insight saved.";
+      $("#insightDetail").textContent = `${Object.keys(record.citations || {}).length} citation(s) recorded for ${record.paper_unique_ids.length} paper(s).`;
+      showToast("Global insight saved to IndexedDB.");
+    } catch (error) {
+      if (error instanceof QueueStopError || stopRequested) {
+        $("#insightStatus").textContent = "Global insight fetch stopped.";
+      } else {
+        $("#insightStatus").textContent = "Global insight failed.";
+        $("#insightDetail").textContent = error.message;
+        showToast(error.message, true);
+      }
+    } finally {
+      insightRunning = false;
+      setTaskRunning(false);
+      await refreshDatabase();
+    }
+  }
+
+  async function fetchMissingInsights() {
+    if (taskRunning) return;
+
+    try {
+      await getActiveSciSpaceTab();
+    } catch (error) {
+      setBadge("SciSpace tab required", "error");
+      return showToast(error.message, true);
+    }
+
+    const delayMs = safeDelay($("#insightDelay"));
+    const runs = await loadRuns();
+    const storedRuns = new Set((await SciSpaceDB.getAllFromStore("globalInsights")).map(row => row.run_id));
+    const pending = runs.filter(run => !storedRuns.has(run.id) && Array.isArray(run.unique_ids) && run.unique_ids.length);
+
+    if (!pending.length) {
+      $("#insightStatus").textContent = "Every saved run already has a global insight.";
+      $("#insightDetail").textContent = "";
+      return;
+    }
+
+    stopRequested = false;
+    insightRunning = true;
+    setTaskRunning(true);
+    const counter = { value: 0 };
+    let done = 0;
+    let failure = null;
+
+    $("#insightProgress").max = pending.length;
+    $("#insightProgress").value = 0;
+    $("#insightProgressText").textContent = `0 / ${pending.length}`;
+
+    try {
+      for (const run of pending) {
+        if (stopRequested) break;
+        $("#insightStatus").textContent = `Global insight ${done + 1} / ${pending.length}: ${shortQuery(run.query, 40)}`;
+        $("#insightDetail").textContent = `Summarising the first ${Math.min(5, run.unique_ids.length)} of ${run.unique_ids.length} papers.`;
+        await fetchGlobalInsightForRun(run, delayMs, counter);
+        done += 1;
+        $("#insightProgress").value = done;
+        $("#insightProgressText").textContent = `${done} / ${pending.length}`;
+      }
+    } catch (error) {
+      if (error instanceof QueueStopError || stopRequested) {
+        // Stopped by user; completed runs stay saved.
+      } else {
+        failure = error;
+      }
+    }
+
+    insightRunning = false;
+    setTaskRunning(false);
+
+    if (failure) {
+      const status = Number.isInteger(failure.status) ? failure.status : null;
+      $("#insightStatus").textContent = `Global insight batch terminated${status ? ` (HTTP ${status})` : ""}.`;
+      $("#insightDetail").textContent = `${failure.message} · ${done} of ${pending.length} run(s) saved. Fix the SciSpace session, then run again.`;
+      showToast(`Global insight terminated: ${failure.message}`, true);
+    } else if (stopRequested) {
+      $("#insightStatus").textContent = "Global insight batch stopped by user.";
+      $("#insightDetail").textContent = `${done} of ${pending.length} run(s) saved.`;
+      showToast("Global insight batch stopped.");
+    } else {
+      $("#insightStatus").textContent = `Global insight complete: ${done} run(s) saved.`;
+      $("#insightDetail").textContent = "Each record stores only global_insight and its citation map.";
+      showToast(`Global insight saved for ${done} run(s).`);
+    }
+
+    await refreshDatabase();
+  }
+
+  // ---------------------------------------------------------------------------
   // Database tab
   // ---------------------------------------------------------------------------
 
@@ -1157,6 +1435,7 @@
       const runs = await loadRuns();
       renderRecentRuns(runs);
       renderRunOptions(runs);
+      await refreshInsightPanel();
       $("#dbStatus").textContent = "IndexedDB ready";
     } catch (error) {
       $("#dbStatus").textContent = "Database error";
@@ -1237,6 +1516,10 @@
     $("#refreshDatabase").addEventListener("click", refreshDatabase);
     $("#scanCoreQueue").addEventListener("click", scanCoreQueue);
     $("#runCoreQueue").addEventListener("click", runCoreQueue);
+    $("#insightRunSelect").addEventListener("change", applyInsightRunSelection);
+    $("#fetchInsight").addEventListener("click", () => void fetchInsightSelected());
+    $("#fetchMissingInsights").addEventListener("click", () => void fetchMissingInsights());
+    $("#refreshInsights").addEventListener("click", () => void refreshInsightPanel());
     $("#exportBackup").addEventListener("click", exportDatabase);
     $("#importFile").addEventListener("change", () => { $("#importBackup").disabled = !$("#importFile").files?.length; });
     $("#importBackup").addEventListener("click", importDatabase);

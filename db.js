@@ -2,7 +2,7 @@
   "use strict";
 
   const DB_NAME = "SciSpaceResearchCollector";
-  const DB_VERSION = 3;
+  const DB_VERSION = 4;
   const QUERY_KEY_PREFIX = "q_";
   const STORE_NAMES = [
     "papers",
@@ -11,6 +11,7 @@
     "searchResults",
     "vectorPages",
     "columnData",
+    "globalInsights",
     "meta"
   ];
 
@@ -453,6 +454,11 @@
           db.createObjectStore("meta", { keyPath: "key" });
         }
 
+        if (!db.objectStoreNames.contains("globalInsights")) {
+          const store = db.createObjectStore("globalInsights", { keyPath: "run_id" });
+          store.createIndex("fetched_at", "fetched_at", { unique: false });
+        }
+
         if (oldVersion > 0 && oldVersion < 3) {
           migrateRunsToQueryKeys(transaction);
         }
@@ -730,6 +736,77 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Global insights
+  // ---------------------------------------------------------------------------
+
+  // SciSpace's global insight response carries the summary text and a
+  // context_map keyed by footnote number ("1".."5"). Only the identifiers of
+  // the papers actually present in context_map are kept; nothing is inferred
+  // from position or from the requested paper list.
+  function extractGlobalInsightCitations(response) {
+    const contextMap = response?.context_map;
+    const citations = {};
+    if (!contextMap || typeof contextMap !== "object" || Array.isArray(contextMap)) return citations;
+    for (const [key, entry] of Object.entries(contextMap)) {
+      if (!/^\d+$/.test(key)) continue;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const uniqueId = typeof entry.unique_id === "string" && entry.unique_id ? entry.unique_id : null;
+      const fullSlug = typeof entry.full_slug === "string" && entry.full_slug ? entry.full_slug : null;
+      if (!uniqueId && !fullSlug) continue;
+      citations[key] = { unique_id: uniqueId, full_slug: fullSlug };
+    }
+    return citations;
+  }
+
+  function buildGlobalInsightRecord(run, input) {
+    const response = input?.response ?? {};
+    const body = response?.global_insight !== undefined ? response : (response?.data ?? response);
+    const insightText = typeof body?.global_insight === "string" ? body.global_insight : "";
+    return {
+      run_id: run.id,
+      query: String(run.query ?? ""),
+      language: run.language || "en",
+      model_variant: run.model_variant || "V1",
+      paper_unique_ids: Array.isArray(input?.ids) ? input.ids.slice(0, 5) : [],
+      entity_full_slugs: Array.isArray(input?.entity_full_slugs) ? input.entity_full_slugs.slice(0, 5) : [],
+      global_insight: insightText,
+      citations: extractGlobalInsightCitations(body),
+      fetched_at: new Date().toISOString()
+    };
+  }
+
+  async function saveGlobalInsight(record) {
+    if (!record?.run_id) throw new Error("A global insight needs a run_id.");
+    const db = await openDB();
+    const tx = db.transaction("globalInsights", "readwrite");
+    const done = transactionToPromise(tx);
+    tx.objectStore("globalInsights").put(record);
+    await done;
+    return record;
+  }
+
+  async function getGlobalInsight(runId) {
+    const db = await openDB();
+    const tx = db.transaction("globalInsights", "readonly");
+    const done = transactionToPromise(tx);
+    const row = await requestToPromise(tx.objectStore("globalInsights").get(runId));
+    await done;
+    return row || null;
+  }
+
+  async function getPapersByIds(uniqueIds) {
+    const ids = Array.isArray(uniqueIds) ? uniqueIds.filter(Boolean) : [];
+    if (!ids.length) return [];
+    const db = await openDB();
+    const tx = db.transaction("papers", "readonly");
+    const done = transactionToPromise(tx);
+    const store = tx.objectStore("papers");
+    const rows = await Promise.all(ids.map(uniqueId => requestToPromise(store.get(uniqueId))));
+    await done;
+    return rows.filter(Boolean);
+  }
+
+  // ---------------------------------------------------------------------------
   // Generic store helpers
   // ---------------------------------------------------------------------------
 
@@ -765,7 +842,7 @@
     for (const name of STORE_NAMES) stores[name] = await getAllFromStore(name);
     return {
       format: "scispace-research-collector-backup",
-      format_version: 3,
+      format_version: 4,
       exported_at: new Date().toISOString(),
       database_name: DB_NAME,
       stores
@@ -843,6 +920,9 @@
     runConsolidated.results.forEach(row => tx.objectStore("searchResults").put(row));
     runConsolidated.pages.forEach(page => tx.objectStore("vectorPages").put(page));
     columnRowsById.forEach(row => tx.objectStore("columnData").put(row));
+    for (const row of (Array.isArray(incoming.globalInsights) ? incoming.globalInsights : [])) {
+      if (row?.run_id) tx.objectStore("globalInsights").put(row);
+    }
 
     for (const row of (Array.isArray(incoming.meta) ? incoming.meta : [])) {
       if (!row?.key) continue;
@@ -883,6 +963,11 @@
     saveColumnResult,
     getStoredColumnCellIds,
     getColumnCellsByRequestTerm,
+    extractGlobalInsightCitations,
+    buildGlobalInsightRecord,
+    saveGlobalInsight,
+    getGlobalInsight,
+    getPapersByIds,
     getAllFromStore,
     getLatestRun,
     getCounts,

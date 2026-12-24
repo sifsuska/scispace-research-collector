@@ -105,6 +105,11 @@ h3 { margin: 0; font-size: 12px; }
 .queue-item.queue-pending { border-style: dashed; }
 .queue-item.queue-failed { border-color: #efc9c9; }
 .queue-item .run-meta span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insight-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fcfdff; margin-top: 8px; }
+.insight-text { white-space: pre-wrap; font-size: 11px; line-height: 1.55; margin: 8px 0; color: var(--ink); }
+.insight-text a { color: var(--blue); text-decoration: none; font-weight: 600; }
+.insight-citations { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; font-size: 10px; color: var(--muted); }
+.insight-citations a { color: var(--blue); text-decoration: none; }
 .import-label { margin-top: 15px; }
 input[type="file"] { padding: 7px; font-size: 10px; }
 .checkbox-line { display: flex; align-items: center; gap: 7px; margin: 10px 1px; color: #4f5d70; font-size: 10px; }

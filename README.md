@@ -11,6 +11,7 @@ A Chrome Manifest V3 extension that opens a side panel only on `https://scispace
 - One `searchRuns` record per exact query (text, language and model variant). Running or re-running the same query refreshes that record instead of creating a duplicate.
 - Re-run from the Database tab; the previous and new paper lists are compared and the delta (`added` / `removed`) is stored on the run.
 - Core columns queue: scans every saved search run against the `request_search_term` index on `columnData` and queues runs that still lack any of the first four columns (Insights, TL;DR, Conclusions, Results) for any of their papers. Busy responses (429, 5xx, no response) wait 1 minute and retry; 401, 403 or another 4xx response terminates the queue with the remaining entries still queued.
+- Global insight per question: calls SciSpace's `/api/paper-info/global-insights` with the first five papers of a run. Only the returned `global_insight` text and the citation map (footnote number → paper from `context_map`) are stored in the `globalInsights` store; the rest of the response is discarded and citations are never inferred from paper order. `[^N]` footnotes are rendered as links to the cited paper.
 - Normalized `papers` and `authors` records based on the supplied header definitions.
 - Original vector-search response saved in `vectorPages` for future reprocessing.
 - Search-run metadata and page-to-paper relationships; a page snapshot is replaced when it is re-fetched.
@@ -71,14 +72,25 @@ The **Core columns queue** (at the bottom of the **22 Columns** tab) keeps the f
 - On 401, 403 or any other 4xx response the queue terminates immediately: the interrupted run returns to pending, the status line names the HTTP code, and remaining entries stay queued so the queue can be resumed after the SciSpace session is fixed.
 - Completed cells are saved to `columnData` with the run's query as `request_search_term`, so a re-scan only queues what is still missing.
 
-### 4. Export and restore
+### 4. Fetch global insight
+
+The **Global Insight** tab requests SciSpace's global insight for a search run (its first five papers, in stored result order).
+
+- Pick a run; its query appears in the read-only field and becomes `search_term`.
+- Click **Fetch global insight** for that run, or **Fetch all missing runs** to fetch every run that has no stored insight yet.
+- The request body matches SciSpace's app: `search_term`, `entity_full_slugs` (from the stored `papers` records), `language`, `entity_type: "PAPER"`, `model_variant: "V1"`, `settings: { citation_style: "apa", answer_format: "bulleted" }`.
+- Only two things are saved per run, keyed by `run_id`: the `global_insight` text verbatim, and `citations` — for each numeric footnote key present in SciSpace's `context_map`, the paper's `unique_id` and `full_slug` as returned. Empty entries and non-numeric keys are dropped; no citation is ever assigned from the requested paper list. Runs, query, requested paper IDs and slugs are kept only as provenance.
+- The stored insight is rendered with line breaks preserved. Each `[^N]` marker links to `https://scispace.com/papers/<full_slug>` only when the stored citation has a safe slug; otherwise it stays plain text.
+- Busy responses (429, 5xx, no response) wait 1 minute and retry the identical request; 401, 403 or another 4xx stops a batch and the failed run is not stored.
+
+### 5. Export and restore
 
 - Open **Database**.
 - Click **Export database JSON** to save a complete backup.
 - To restore, select that JSON file and click **Import selected backup**.
 - Import merges records by default. Select **Replace existing local data** to clear the current stores before importing.
 
-The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `vectorPages`, `columnData`, and `meta` (backup `format_version` 3). Older backups are normalized during import: duplicate query runs are consolidated and column rows are reduced to one per paper-column pair.
+The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `vectorPages`, `columnData`, `globalInsights`, and `meta` (backup `format_version` 4). Older backups are normalized during import: duplicate query runs are consolidated and column rows are reduced to one per paper-column pair.
 
 ## IndexedDB schema
 
@@ -90,9 +102,10 @@ The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `ve
 | `searchResults` | `id` | Search run, page, result position, paper ID |
 | `vectorPages` | `id` | Full page response, keyed by run and page |
 | `columnData` | `id` | `[unique_id, key]`; numeric paper ID stored in `paper_id`, request term in `request_search_term` |
+| `globalInsights` | `run_id` | Only `global_insight`, `citations` (footnote number → `{ unique_id, full_slug }` from SciSpace's `context_map`), plus `query`, `language`, `model_variant`, requested `paper_unique_ids` / `entity_full_slugs` and `fetched_at` |
 | `meta` | `key` | Small database metadata values |
 
-Schema version 3. Opening version 1 or 2 databases upgrades in place:
+Schema version 4. Opening version 1–3 databases upgrades in place and adds the `globalInsights` store (`globalInsights` is a new store in version 4):
 
 - Old `searchRuns` rows for the same query are consolidated into one record, and their page snapshots and result rows are remapped to the deterministic run key.
 - Column rows are collapsed to one record per `[unique_id, key]`, keeping the most recently fetched value.
@@ -103,6 +116,6 @@ Keep the same unpacked extension folder when updating, so Chrome keeps the same 
 
 - The endpoints in this extension are based on the request examples supplied for this project. They are application endpoints, not a documented public SciSpace API, and SciSpace may change them.
 - You must be signed in to SciSpace in the active tab. The extension does not bypass authentication or access controls.
-- The extension intentionally limits its network bridge to three SciSpace API paths. It does not read or upload data to a separate server.
+- The extension intentionally limits its network bridge to four SciSpace API paths (`/api/vector-search`, `/api/paper-info/columns/bulk-data`, `/api/paper-info/columns/data`, `/api/paper-info/global-insights`). It does not read or upload data to a separate server.
 - All collected records remain in this browser profile's extension IndexedDB unless you export them.
 - A large crawl across all 22 columns can take a while. The delay is enforced between all bulk and individual requests to avoid rapid-fire traffic.
