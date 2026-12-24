@@ -7,13 +7,17 @@ A Chrome Manifest V3 extension that opens a side panel only on `https://scispace
 - Tab-specific Chrome side panel, disabled outside SciSpace.
 - Sequential vector search for pages 1–10 (or a smaller selected range).
 - Minimum 2,000 ms delay between API requests.
+- One `searchRuns` record per exact query (text, language and model variant). Running or re-running the same query refreshes that record instead of creating a duplicate.
+- Re-run from the Database tab; the previous and new paper lists are compared and the delta (`added` / `removed`) is stored on the run.
 - Normalized `papers` and `authors` records based on the supplied header definitions.
 - Original vector-search response saved in `vectorPages` for future reprocessing.
-- Search-run metadata and page-to-paper relationships.
+- Search-run metadata and page-to-paper relationships; a page snapshot is replaced when it is re-fetched.
 - All 22 generic columns, selectable individually or together.
-- Bulk column requests, default batch size 20.
+- Per-paper column retrieval by default: one request carries all selected column keys for one paper (`keys: [...]`, `unique_ids: [paperId]`). If SciSpace rejects that payload, the collector falls back to one column per request for the rest of the run.
+- Legacy per-column retrieval remains available: one column key for a batch of papers through `/bulk-data`.
+- Optional skipping of column cells that are already stored.
 - Missing IDs, including IDs listed in `not_found`, retried through the individual `/columns/data` endpoint.
-- JSON export and import of every IndexedDB store.
+- JSON export and import of every IndexedDB store (import normalizes older backups).
 - No external database or API key. The extension uses the SciSpace session already active in the tab.
 
 ## Install in Chrome or Chromium
@@ -30,7 +34,7 @@ The extension requires Chrome 116 or newer for the tab-specific side panel workf
 
 ## Workflow
 
-### 1. Collect vector-search results
+### 1. Collect or re-run a query
 
 - Enter a query.
 - Select the page range. The maximum page is 10.
@@ -40,15 +44,22 @@ The extension requires Chrome 116 or newer for the tab-specific side panel workf
 
 The request body uses the supplied vector-search parameters: `page`, `q`, `language`, and `model_variant`.
 
+The run is keyed by the query text (normalized), language and model variant. Starting the same query again is a re-run: the existing run is refreshed, `run_count` is incremented, and each re-fetched page replaces its previous snapshot. Vector search can return a slightly different list, so after a re-run the status line reports how many papers were added or dropped. Pages outside the selected range are removed from the run.
+
+To re-run a different stored query, open **Database**, then click **Re-run search** on its run card. The form is filled with that run's query, language and page range, and the refresh starts immediately.
+
 ### 2. Retrieve generic columns
 
 - Open **22 Columns**.
+- Choose the search run whose papers should be queried.
 - Check the columns to retrieve.
-- Use the same search term as the vector search, or provide a different one.
-- Choose a batch size (default 20; maximum 50).
-- Click **Fetch selected columns**.
+- Use the same term as the vector search, or provide a different one.
+- Choose a request strategy:
+  - **Per paper — columns batched per row** (default): one `/columns/data` request carries every selected column for one paper, e.g. `{"keys":["insights","tldr",…],"unique_ids":["<paper unique_id>"],…}`. This lets SciSpace reuse one paper's context for all of its columns instead of loading many papers for one column.
+  - **Per column — bulk across papers**: the previous behaviour, using `/bulk-data` with one column key and a batch of paper IDs.
+- Leave **Skip cells already saved** checked to avoid re-fetching stored values.
 
-Each bulk request uses `column_type: GENERIC_COLUMN`, `entity_type: PAPER`, and `model_variant: V1`. Any ID absent from a bulk result, including IDs in `not_found`, is retried individually. All requests are sequential and separated by the configured delay.
+If SciSpace rejects the multi-column payload, the collector tries the equivalent `key: [...]` spelling on the same paper, and if that is rejected too it finishes the run with single-column requests. Either way the status line reports which fallback was used. Column results are keyed by paper and column only; the search term is stored as request context (`request_search_term`). Any ID absent from a bulk result, including IDs in `not_found`, is retried individually. All requests are sequential and separated by the configured delay.
 
 ### 3. Export and restore
 
@@ -57,21 +68,26 @@ Each bulk request uses `column_type: GENERIC_COLUMN`, `entity_type: PAPER`, and 
 - To restore, select that JSON file and click **Import selected backup**.
 - Import merges records by default. Select **Replace existing local data** to clear the current stores before importing.
 
-The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `vectorPages`, `columnData`, and `meta`.
+The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `vectorPages`, `columnData`, and `meta` (backup `format_version` 3). Older backups are normalized during import: duplicate query runs are consolidated and column rows are reduced to one per paper-column pair.
 
 ## IndexedDB schema
 
 | Store | Primary key | Notes |
 |---|---|---|
-| `papers` | `unique_id` | Normalized paper fields plus `raw_json` |
+| `papers` | `unique_id` | Normalized paper fields plus `raw_json`; numeric SciSpace `id` and `full_slug` are kept |
 | `authors` | `id` | `unique_id:author_index`, with paper reference |
-| `searchRuns` | `id` | Query, page range, status, timestamps, paper IDs |
+| `searchRuns` | `id` | Deterministic query key (`q_…`); query, page range, status, timestamps, `run_count`, paper IDs, `last_delta` |
 | `searchResults` | `id` | Search run, page, result position, paper ID |
 | `vectorPages` | `id` | Full page response, keyed by run and page |
-| `columnData` | `id` | `[unique_id, key, search_term]` |
+| `columnData` | `id` | `[unique_id, key]`; numeric paper ID stored in `paper_id`, request term in `request_search_term` |
 | `meta` | `key` | Small database metadata values |
 
-Column records are keyed by paper, column key, and search term. This allows the same paper and column to retain different answers when queried with different terms.
+Schema version 3. Opening version 1 or 2 databases upgrades in place:
+
+- Old `searchRuns` rows for the same query are consolidated into one record, and their page snapshots and result rows are remapped to the deterministic run key.
+- Column rows are collapsed to one record per `[unique_id, key]`, keeping the most recently fetched value.
+
+Keep the same unpacked extension folder when updating, so Chrome keeps the same extension identity and IndexedDB.
 
 ## Important limitations
 

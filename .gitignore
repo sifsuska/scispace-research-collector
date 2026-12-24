@@ -1,3 +1,4 @@
+scispace-research-collector.*
 # ---- Chrome extension packaging ----
 *.crx
 *.pem

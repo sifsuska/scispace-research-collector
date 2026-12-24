@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SciSpace Research Collector",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Collect SciSpace vector-search results and generic paper columns into a local IndexedDB database.",
   "minimum_chrome_version": "116",
   "permissions": [

@@ -61,7 +61,7 @@
 
       <div class="notice notice-info">
         <strong>Rate limit safeguard</strong>
-        <span>Pages are requested one at a time. The delay cannot be set below 2,000 ms.</span>
+        <span>Pages are requested one at a time. The delay cannot be set below 2,000 ms. Running the same query again refreshes that query's run instead of creating a duplicate.</span>
       </div>
 
       <div class="button-row">
@@ -82,25 +82,45 @@
           <p class="eyebrow">02 / GENERIC COLUMNS</p>
           <h2>Retrieve paper analysis</h2>
         </div>
-        <span class="step-tag">Bulk first</span>
+        <span class="step-tag">Per paper</span>
       </div>
       <div class="notice notice-info compact-notice">
-        Column results are associated with both the paper ID and this search term. Use the same term as the vector search when appropriate.
+        This term is sent to SciSpace as request context. Saved results are keyed only by paper and column, so a later query updates that same paper-column value.
       </div>
 
-      <label class="field-label" for="columnSearchTerm">Column search term</label>
+      <label class="field-label" for="columnRunSelect">Search run to query</label>
+      <select id="columnRunSelect" disabled>
+        <option value="">No search run yet — collect a query first</option>
+      </select>
+
+      <label class="field-label" for="columnSearchTerm">API guidance search term</label>
       <textarea id="columnSearchTerm" rows="3" placeholder="Search term sent to SciSpace's generic-column API"></textarea>
 
       <div class="field-grid two-col">
         <div>
-          <label class="field-label" for="batchSize">Bulk batch size</label>
-          <input id="batchSize" type="number" min="1" max="50" value="20">
+          <label class="field-label" for="columnStrategy">Request strategy</label>
+          <select id="columnStrategy">
+            <option value="per-paper" selected>Per paper — columns batched per row</option>
+            <option value="per-column">Per column — bulk across papers</option>
+          </select>
         </div>
         <div>
           <label class="field-label" for="columnDelay">Delay between requests</label>
           <div class="input-suffix"><input id="columnDelay" type="number" min="2000" step="500" value="2000"><span>ms</span></div>
         </div>
       </div>
+
+      <div class="field-grid two-col">
+        <div>
+          <label class="field-label" for="batchSize">Bulk batch size (per column)</label>
+          <input id="batchSize" type="number" min="1" max="50" value="20" disabled>
+        </div>
+        <div>
+          <label class="field-label">Already stored cells</label>
+          <label class="checkbox-line"><input id="skipStoredColumns" type="checkbox" checked><span>Skip cells already saved</span></label>
+        </div>
+      </div>
+      <p id="columnStrategyHint" class="muted small footnote"></p>
 
       <div class="column-list-header">
         <div>
@@ -119,7 +139,7 @@
       <div class="progress-card">
         <div class="progress-topline"><span id="columnStatus">Ready to retrieve columns.</span><strong id="columnProgressText">0%</strong></div>
         <progress id="columnProgress" value="0" max="100"></progress>
-        <div id="columnDetail" class="muted small">Uses /bulk-data first; missing paper IDs are retried individually.</div>
+        <div id="columnDetail" class="muted small">One request per paper covers all selected columns; missing cells are retried individually.</div>
       </div>
       <p class="small muted footnote">The column API is called sequentially. A missing value is not treated as a successful result.</p>
     </section>
@@ -136,12 +156,12 @@
       <div class="stats-grid">
         <div class="stat-card"><span>Papers</span><strong id="countPapers">—</strong></div>
         <div class="stat-card"><span>Authors</span><strong id="countAuthors">—</strong></div>
-        <div class="stat-card"><span>Search runs</span><strong id="countRuns">—</strong></div>
+        <div class="stat-card"><span>Unique queries</span><strong id="countRuns">—</strong></div>
         <div class="stat-card"><span>Column values</span><strong id="countColumns">—</strong></div>
       </div>
 
       <div class="subsection-heading">
-        <h3>Recent search runs</h3>
+        <h3>Search runs — one per query</h3>
         <button id="refreshDatabase" class="text-button" type="button">Refresh</button>
       </div>
       <div id="recentRuns" class="recent-runs"><p class="muted small">No searches recorded yet.</p></div>
