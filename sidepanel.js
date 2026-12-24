@@ -174,9 +174,9 @@
 
   function renderColumnChecklist() {
     const target = $("#columnChecklist");
-    target.innerHTML = COLUMNS.map(column => `
+    target.innerHTML = COLUMNS.map((column, index) => `
       <label class="column-option">
-        <input type="checkbox" value="${column.key}" checked>
+        <input type="checkbox" value="${column.key}"${index < 5 ? " checked" : ""}>
         <span>${column.display_name}</span>
       </label>
     `).join("");
