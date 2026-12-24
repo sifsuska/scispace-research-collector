@@ -35,7 +35,7 @@
   let activeApiRequest = null;
   let taskRunning = false;
   let toastTimer = null;
-  let columnTermWasEdited = false;
+  let pendingRunSelection = null;
   let runsCache = [];
 
   function sleep(ms) {
@@ -82,7 +82,7 @@
   }
 
   function safeDelay(input) {
-    const value = clampInteger(input.value, 2000, 60000, 2000);
+    const value = clampInteger(input.value, 500, 60000, 1000);
     input.value = String(value);
     return value;
   }
@@ -191,10 +191,10 @@
     return text.length > limit ? `${text.slice(0, limit)}…` : text;
   }
 
-  function runForSearchTerm(runs) {
-    const term = SciSpaceDB.normalizeQueryText($("#columnSearchTerm").value);
-    if (!term) return null;
-    return runs.find(run => SciSpaceDB.normalizeQueryText(run.query) === term) || null;
+  function applySelectedRun() {
+    const select = $("#columnRunSelect");
+    const run = runsCache.find(item => item.id === select.value) || null;
+    $("#columnSearchTerm").value = run?.query ?? "";
   }
 
   function renderRunOptions(runs) {
@@ -203,6 +203,7 @@
     if (!runs.length) {
       select.innerHTML = '<option value="">No search run yet — collect a query first</option>';
       select.disabled = true;
+      applySelectedRun();
       return;
     }
     select.disabled = false;
@@ -210,8 +211,12 @@
     select.innerHTML = runs.map(run => `
       <option value="${escapeHtml(run.id)}">${escapeHtml(shortQuery(run.query))} · ${Number(run.paper_count || 0)} papers</option>
     `).join("");
-    const fallback = runs.some(run => run.id === previous) ? previous : (runForSearchTerm(runs)?.id || runs[0].id);
-    select.value = fallback;
+    const target = pendingRunSelection && runs.some(run => run.id === pendingRunSelection)
+      ? pendingRunSelection
+      : (runs.some(run => run.id === previous) ? previous : runs[0].id);
+    pendingRunSelection = null;
+    select.value = target;
+    applySelectedRun();
   }
 
   function renderRecentRuns(runs) {
@@ -251,7 +256,6 @@
     $("#pageStart").value = String(run.page_start || 1);
     $("#pageEnd").value = String(run.page_end || 10);
     $("#searchDelay").value = String(run.delay_ms || 2000);
-    if (!columnTermWasEdited) $("#columnSearchTerm").value = run.query;
     setTab("collect");
     await runVectorCrawl(run);
   }
@@ -311,6 +315,7 @@
         delay_ms: delayMs
       });
       run = started.run;
+      pendingRunSelection = run.id;
       previousUniqueIds = started.previousUniqueIds;
       isRerunRun = Boolean(started.existing);
       if (isRerunRun) {
@@ -438,24 +443,26 @@
     if (taskRunning) return;
 
     const columns = selectedColumns();
-    const searchTerm = $("#columnSearchTerm").value.trim();
     const batchSize = clampInteger($("#batchSize").value, 1, 50, 20);
     const delayMs = safeDelay($("#columnDelay"));
     const strategy = $("#columnStrategy").value === "per-column" ? "per-column" : "per-paper";
     const skipStored = $("#skipStoredColumns").checked;
     $("#batchSize").value = String(batchSize);
 
-    if (!searchTerm) return showToast("Enter a column search term first.", true);
     if (!columns.length) return showToast("Select at least one generic column.", true);
 
     let run;
     let uniqueIds;
+    let searchTerm;
     try {
       await getActiveSciSpaceTab();
       const selectedRunId = $("#columnRunSelect").value;
       run = selectedRunId ? await SciSpaceDB.getSearchRun(selectedRunId) : null;
       if (!run) run = await SciSpaceDB.getLatestRun();
       if (!run) throw new Error("There is no vector-search run yet. Collect search pages first.");
+      searchTerm = String(run.query || "").trim();
+      if (!searchTerm) throw new Error("The selected run has no query text to send as the search term.");
+      $("#columnSearchTerm").value = searchTerm;
       uniqueIds = await SciSpaceDB.getUniqueIdsForRun(run.id);
       if (!uniqueIds.length) throw new Error("That search run has no paper IDs to query.");
     } catch (error) {
@@ -844,18 +851,9 @@
 
   async function init() {
     renderColumnChecklist();
-    $("#columnSearchTerm").value = $("#searchQuery").value;
-    $("#searchQuery").addEventListener("input", () => {
-      if (!columnTermWasEdited) $("#columnSearchTerm").value = $("#searchQuery").value;
-    });
-    $("#columnSearchTerm").addEventListener("input", () => {
-      columnTermWasEdited = true;
-      if (!runsCache.length) return;
-      const match = runForSearchTerm(runsCache);
-      if (match) $("#columnRunSelect").value = match.id;
-    });
 
     $$(".tab-button").forEach(button => button.addEventListener("click", () => setTab(button.dataset.tab)));
+    $("#columnRunSelect").addEventListener("change", applySelectedRun);
     $("#startCrawl").addEventListener("click", () => runVectorCrawl());
     $("#fetchColumns").addEventListener("click", runColumnFetch);
     $("#stopTask").addEventListener("click", requestStop);

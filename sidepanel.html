@@ -55,7 +55,7 @@
         </div>
         <div>
           <label class="field-label" for="searchDelay">Delay between requests</label>
-          <div class="input-suffix"><input id="searchDelay" type="number" min="2000" step="500" value="2000"><span>ms</span></div>
+          <div class="input-suffix"><input id="searchDelay" type="number" min="500" step="500" value="500"><span>ms</span></div>
         </div>
       </div>
 
@@ -85,7 +85,7 @@
         <span class="step-tag">Per paper</span>
       </div>
       <div class="notice notice-info compact-notice">
-        This term is sent to SciSpace as request context. Saved results are keyed only by paper and column, so a later query updates that same paper-column value.
+        The search term is taken from the selected run's query and is read-only. It is sent to SciSpace as request context; saved results are keyed only by paper and column.
       </div>
 
       <label class="field-label" for="columnRunSelect">Search run to query</label>
@@ -93,8 +93,8 @@
         <option value="">No search run yet — collect a query first</option>
       </select>
 
-      <label class="field-label" for="columnSearchTerm">API guidance search term</label>
-      <textarea id="columnSearchTerm" rows="3" placeholder="Search term sent to SciSpace's generic-column API"></textarea>
+      <label class="field-label" for="columnSearchTerm">Search term (from the selected run)</label>
+      <textarea id="columnSearchTerm" rows="3" readonly placeholder="Selected run's query appears here"></textarea>
 
       <div class="field-grid two-col">
         <div>
@@ -106,7 +106,7 @@
         </div>
         <div>
           <label class="field-label" for="columnDelay">Delay between requests</label>
-          <div class="input-suffix"><input id="columnDelay" type="number" min="2000" step="500" value="2000"><span>ms</span></div>
+          <div class="input-suffix"><input id="columnDelay" type="number" min="500" step="500" value="500"><span>ms</span></div>
         </div>
       </div>
 

@@ -51,9 +51,8 @@ To re-run a different stored query, open **Database**, then click **Re-run searc
 ### 2. Retrieve generic columns
 
 - Open **22 Columns**.
-- Choose the search run whose papers should be queried.
+- Choose the search run whose papers should be queried. Its query fills the read-only **Search term (from the selected run)** field, which becomes the request's `search_term`.
 - Check the columns to retrieve.
-- Use the same term as the vector search, or provide a different one.
 - Choose a request strategy:
   - **Per paper — columns batched per row** (default): one `/columns/data` request carries every selected column for one paper, e.g. `{"keys":["insights","tldr",…],"unique_ids":["<paper unique_id>"],…}`. This lets SciSpace reuse one paper's context for all of its columns instead of loading many papers for one column.
   - **Per column — bulk across papers**: the previous behaviour, using `/bulk-data` with one column key and a batch of paper IDs.
