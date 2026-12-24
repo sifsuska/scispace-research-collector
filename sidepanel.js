@@ -38,6 +38,28 @@
   let pendingRunSelection = null;
   let runsCache = [];
 
+  const VECTOR_PAGES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const CORE_COLUMN_KEYS = ["insights", "tldr", "conclusions", "results"];
+  const CORE_BATCH_SHAPES = ["keys", "key"];
+  const CORE_BUSY_WAIT_MS = 60000;
+
+  let coreQueue = [];
+  let coreQueueRunning = false;
+  let coreBatchShapeIndex = 0;
+  let coreBatchSupported = null;
+  let coreEmptyBatchRuns = 0;
+  let coreRequestCount = 0;
+
+  class QueueStopError extends Error {
+    constructor() {
+      super("Queue stopped.");
+    }
+  }
+
+  function coreQueueHasPending() {
+    return coreQueue.some(item => item.status === "pending");
+  }
+
   function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
@@ -72,6 +94,8 @@
     $("#startCrawl").disabled = value;
     $("#fetchColumns").disabled = value;
     $("#stopTask").disabled = !value;
+    $("#scanCoreQueue").disabled = value;
+    $("#runCoreQueue").disabled = value || coreQueueRunning || !coreQueueHasPending();
     $$(".run-rerun").forEach(button => { button.disabled = value; });
   }
 
@@ -116,8 +140,10 @@
 
     if (!response?.ok) {
       const detail = response?.data?.message || response?.data?.error || response?.error || "Unknown API error.";
-      const status = response?.status ? ` (HTTP ${response.status})` : "";
-      throw new Error(`${detail}${status}`);
+      const statusText = response?.status ? ` (HTTP ${response.status})` : "";
+      const failure = new Error(`${detail}${statusText}`);
+      failure.status = Number.isInteger(response?.status) ? response.status : null;
+      throw failure;
     }
     return response.data;
   }
@@ -126,6 +152,7 @@
     stopRequested = true;
     $("#crawlStatus").textContent = "Stopping after the current request…";
     $("#columnStatus").textContent = "Stopping after the current request…";
+    if (coreQueueRunning) $("#queueStatus").textContent = "Stopping after the current request…";
     const active = activeApiRequest;
     if (active) {
       try {
@@ -191,6 +218,22 @@
     return text.length > limit ? `${text.slice(0, limit)}…` : text;
   }
 
+  // One question per non-empty line; blank lines and duplicates (after query
+  // normalization) are ignored so the queue has no repeated work.
+  function parseQueryLines(value) {
+    const seen = new Set();
+    const queries = [];
+    for (const line of String(value ?? "").split(/\r?\n/)) {
+      const query = line.trim();
+      if (!query) continue;
+      const key = SciSpaceDB.normalizeQueryText(query);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      queries.push(query);
+    }
+    return queries;
+  }
+
   function applySelectedRun() {
     const select = $("#columnRunSelect");
     const run = runsCache.find(item => item.id === select.value) || null;
@@ -253,8 +296,6 @@
 
     $("#searchQuery").value = run.query;
     $("#searchLanguage").value = run.language || "en";
-    $("#pageStart").value = String(run.page_start || 1);
-    $("#pageEnd").value = String(run.page_end || 10);
     $("#searchDelay").value = String(run.delay_ms || 2000);
     setTab("collect");
     await runVectorCrawl(run);
@@ -267,17 +308,14 @@
   async function runVectorCrawl(rerunOf = null) {
     if (taskRunning) return;
 
-    const query = $("#searchQuery").value.trim();
-    const pageStart = clampInteger($("#pageStart").value, 1, 10, 1);
-    const pageEnd = clampInteger($("#pageEnd").value, 1, 10, 10);
+    const queries = rerunOf ? [String(rerunOf.query || "").trim()] : parseQueryLines($("#searchQuery").value);
     const language = $("#searchLanguage").value || "en";
     const delayMs = safeDelay($("#searchDelay"));
     const modelVariant = "V1";
 
-    $("#pageStart").value = String(pageStart);
-    $("#pageEnd").value = String(pageEnd);
-    if (!query) return showToast("Enter a research query first.", true);
-    if (pageEnd < pageStart) return showToast("Last page must be greater than or equal to first page.", true);
+    if (!queries.length || !queries[0]) {
+      return showToast("Enter at least one research query, one per line.", true);
+    }
 
     try {
       await getActiveSciSpaceTab();
@@ -288,130 +326,166 @@
 
     stopRequested = false;
     setTaskRunning(true);
-    const totalPages = pageEnd - pageStart + 1;
-    let isRerunRun = Boolean(rerunOf);
-    const expectedRunCount = (Number(rerunOf?.run_count) || 0) + 1;
+
+    const totalPages = queries.length * VECTOR_PAGES.length;
+    const multiQuestion = queries.length > 1;
+    const lastPage = VECTOR_PAGES[VECTOR_PAGES.length - 1];
+    const completed = [];
+    const failed = [];
+    let pagesCompleted = 0;
+    let anyRerun = Boolean(rerunOf);
 
     $("#crawlProgress").max = totalPages;
     $("#crawlProgress").value = 0;
     $("#crawlProgressText").textContent = `0 / ${totalPages}`;
-    $("#crawlStatus").textContent = isRerunRun
-      ? `Re-running this query (run ${expectedRunCount})…`
-      : "Creating search run…";
-    $("#crawlDetail").textContent = "The same query always reuses one run record.";
-
-    let run;
-    let previousUniqueIds = [];
-    let terminalError = null;
-    let pagesCompleted = 0;
+    $("#crawlStatus").textContent = multiQuestion
+      ? `Queued ${queries.length} questions…`
+      : (rerunOf ? "Re-running this query…" : "Creating search run…");
+    $("#crawlDetail").textContent = "Every question is crawled across pages 1–10, one request at a time.";
 
     try {
-      const started = await SciSpaceDB.startSearchRun({
-        query,
-        language,
-        model_variant: modelVariant,
-        page_start: pageStart,
-        page_end: pageEnd,
-        delay_ms: delayMs
-      });
-      run = started.run;
-      pendingRunSelection = run.id;
-      previousUniqueIds = started.previousUniqueIds;
-      isRerunRun = Boolean(started.existing);
-      if (isRerunRun) {
-        $("#crawlStatus").textContent = `Re-running this query (run ${run.run_count})…`;
-      }
-
-      // Pages outside the selected range belong to an older snapshot.
-      await SciSpaceDB.clearRunPagesOutside(run.id, pageStart, pageEnd);
-
-      for (let page = pageStart; page <= pageEnd; page += 1) {
+      for (let index = 0; index < queries.length; index += 1) {
         if (stopRequested) break;
 
-        $("#crawlStatus").textContent = `Fetching page ${page}…`;
-        $("#crawlDetail").textContent = `POST /api/vector-search · page ${page}`;
+        const query = queries[index];
+        const label = multiQuestion ? `Question ${index + 1} / ${queries.length} · ` : "";
+        let run = null;
+        let previousUniqueIds = [];
+        let terminalError = null;
+        let isRerunRun = Boolean(rerunOf);
+        let queryPages = 0;
 
         try {
-          const response = await callSciSpaceApi("/api/vector-search", {
-            page,
-            q: query,
+          const started = await SciSpaceDB.startSearchRun({
+            query,
             language,
-            model_variant: modelVariant
+            model_variant: modelVariant,
+            page_start: VECTOR_PAGES[0],
+            page_end: lastPage,
+            delay_ms: delayMs
           });
-          const savedCount = await SciSpaceDB.saveSearchPage(run.id, page, response);
-          pagesCompleted += 1;
+          run = started.run;
+          pendingRunSelection = run.id;
+          previousUniqueIds = started.previousUniqueIds;
+          isRerunRun = Boolean(started.existing);
+          if (isRerunRun) anyRerun = true;
+          $("#crawlStatus").textContent = `${label}${isRerunRun ? `Re-running (run ${run.run_count})…` : "Starting run…"}`;
+
+          // Only pages 1–10 exist; anything else belongs to an older snapshot.
+          await SciSpaceDB.clearRunPagesOutside(run.id, VECTOR_PAGES[0], lastPage);
+
+          for (const page of VECTOR_PAGES) {
+            if (stopRequested) break;
+
+            $("#crawlStatus").textContent = `${label}Fetching page ${page} of ${VECTOR_PAGES.length}…`;
+            $("#crawlDetail").textContent = shortQuery(query, 90);
+
+            try {
+              const response = await callSciSpaceApi("/api/vector-search", {
+                page,
+                q: query,
+                language,
+                model_variant: modelVariant
+              });
+              const savedCount = await SciSpaceDB.saveSearchPage(run.id, page, response);
+              queryPages += 1;
+              pagesCompleted += 1;
+              const uniqueIds = await SciSpaceDB.getUniqueIdsForRun(run.id);
+              await SciSpaceDB.updateSearchRun(run.id, {
+                pages_completed: queryPages,
+                paper_count: uniqueIds.length,
+                unique_ids: uniqueIds
+              });
+              $("#crawlProgress").value = pagesCompleted;
+              $("#crawlProgressText").textContent = `${pagesCompleted} / ${totalPages}`;
+              $("#crawlDetail").textContent = `Page ${page}: ${savedCount} paper records received · ${uniqueIds.length} unique papers in this run.`;
+            } catch (error) {
+              if (stopRequested || /cancelled/i.test(error.message)) break;
+              terminalError = error;
+              run.errors.push({ page, message: error.message, at: new Date().toISOString() });
+              break;
+            }
+
+            if (page < lastPage && !stopRequested) await sleep(delayMs);
+          }
+
           const uniqueIds = await SciSpaceDB.getUniqueIdsForRun(run.id);
+          const previousSet = new Set(previousUniqueIds);
+          const currentSet = new Set(uniqueIds);
+          const delta = {
+            added: uniqueIds.filter(uniqueId => !previousSet.has(uniqueId)),
+            removed: previousUniqueIds.filter(uniqueId => !currentSet.has(uniqueId)),
+            previous_count: previousUniqueIds.length,
+            current_count: uniqueIds.length,
+            at: new Date().toISOString()
+          };
+          const status = terminalError ? "failed" : (stopRequested ? "stopped" : "completed");
           await SciSpaceDB.updateSearchRun(run.id, {
-            pages_completed: pagesCompleted,
+            status,
+            pages_completed: queryPages,
             paper_count: uniqueIds.length,
-            unique_ids: uniqueIds
+            unique_ids: uniqueIds,
+            last_delta: delta,
+            completed_at: new Date().toISOString(),
+            errors: run.errors
           });
-          $("#crawlProgress").value = pagesCompleted;
-          $("#crawlProgressText").textContent = `${pagesCompleted} / ${totalPages}`;
-          $("#crawlDetail").textContent = `Page ${page}: ${savedCount} paper records received · ${uniqueIds.length} unique papers in this run.`;
+
+          if (terminalError) {
+            failed.push({ query, message: terminalError.message, status: Number.isInteger(terminalError.status) ? terminalError.status : null });
+          } else if (!stopRequested) {
+            completed.push({ query, paperCount: uniqueIds.length, delta });
+          }
         } catch (error) {
-          if (stopRequested || /cancelled/i.test(error.message)) break;
-          terminalError = error;
-          run.errors.push({ page, message: error.message, at: new Date().toISOString() });
-          break;
+          if (run?.id) {
+            try {
+              await SciSpaceDB.updateSearchRun(run.id, {
+                status: "failed",
+                completed_at: new Date().toISOString(),
+                errors: [{ message: error.message, at: new Date().toISOString() }]
+              });
+            } catch {
+              // Preserve the original error for display.
+            }
+          }
+          failed.push({ query, message: error.message, status: Number.isInteger(error.status) ? error.status : null });
         }
 
-        if (page < pageEnd && !stopRequested) await sleep(delayMs);
+        // A 401/403 means the SciSpace session is unusable; stop the queue.
+        const lastFailure = failed[failed.length - 1];
+        if (!stopRequested && lastFailure && (lastFailure.status === 401 || lastFailure.status === 403)) break;
+
+        if (index < queries.length - 1 && !stopRequested) await sleep(delayMs);
       }
 
-      const uniqueIds = await SciSpaceDB.getUniqueIdsForRun(run.id);
-      const previousSet = new Set(previousUniqueIds);
-      const currentSet = new Set(uniqueIds);
-      const delta = {
-        added: uniqueIds.filter(uniqueId => !previousSet.has(uniqueId)),
-        removed: previousUniqueIds.filter(uniqueId => !currentSet.has(uniqueId)),
-        previous_count: previousUniqueIds.length,
-        current_count: uniqueIds.length,
-        at: new Date().toISOString()
-      };
-      const deltaText = delta.added.length || delta.removed.length
-        ? ` · ${delta.added.length ? `+${delta.added.length} new` : "no new papers"}${delta.removed.length ? `, −${delta.removed.length} dropped` : ""} versus the previous snapshot`
-        : " · same paper list as the previous snapshot";
-
-      const status = terminalError ? "failed" : (stopRequested ? "stopped" : "completed");
-      await SciSpaceDB.updateSearchRun(run.id, {
-        status,
-        pages_completed: pagesCompleted,
-        paper_count: uniqueIds.length,
-        unique_ids: uniqueIds,
-        last_delta: delta,
-        completed_at: new Date().toISOString(),
-        errors: run.errors
-      });
-
-      if (terminalError) {
-        $("#crawlStatus").textContent = "Collection stopped because of an API error.";
-        $("#crawlDetail").textContent = terminalError.message;
-        showToast(`Crawl stopped: ${terminalError.message}`, true);
-      } else if (stopRequested) {
-        $("#crawlStatus").textContent = "Collection stopped by user.";
-        $("#crawlDetail").textContent = `${pagesCompleted} pages re-read · ${uniqueIds.length} unique papers saved. Pages that were not reached keep their previous snapshot.`;
-        showToast("Crawl stopped. Completed pages have been saved.");
-      } else {
-        $("#crawlStatus").textContent = isRerunRun ? "Search re-run completed." : "Collection completed.";
-        $("#crawlDetail").textContent = `${pagesCompleted} pages completed · ${uniqueIds.length} unique papers saved${deltaText}.`;
+      if (!multiQuestion && completed.length === 1) {
+        const done = completed[0];
+        const delta = done.delta;
+        const deltaText = delta.added.length || delta.removed.length
+          ? ` · ${delta.added.length ? `+${delta.added.length} new` : "no new papers"}${delta.removed.length ? `, −${delta.removed.length} dropped` : ""} versus the previous snapshot`
+          : " · same paper list as the previous snapshot";
+        $("#crawlStatus").textContent = anyRerun ? "Search re-run completed." : "Collection completed.";
+        $("#crawlDetail").textContent = `${pagesCompleted} pages completed · ${done.paperCount} unique papers saved${deltaText}.`;
         $("#crawlProgress").value = totalPages;
         $("#crawlProgressText").textContent = `${totalPages} / ${totalPages}`;
-        showToast(`Done: ${uniqueIds.length} unique papers for this query.`);
+        showToast(`Done: ${done.paperCount} unique papers for this query.`);
+      } else if (stopRequested) {
+        $("#crawlStatus").textContent = "Collection stopped by user.";
+        $("#crawlDetail").textContent = `${completed.length} of ${queries.length} questions finished · ${pagesCompleted} pages saved. Unfinished questions keep their previous snapshot.`;
+        showToast("Crawl stopped. Completed pages have been saved.");
+      } else if (failed.length) {
+        $("#crawlStatus").textContent = completed.length
+          ? `Finished with ${failed.length} failed question(s).`
+          : "Collection failed.";
+        $("#crawlDetail").textContent = `${completed.length} of ${queries.length} questions completed · ${pagesCompleted} pages saved · Last error: ${failed[failed.length - 1].message}`;
+        showToast(`Crawl error: ${failed[failed.length - 1].message}`, true);
+      } else {
+        $("#crawlStatus").textContent = `Queue complete: ${queries.length} questions.`;
+        $("#crawlDetail").textContent = `${queries.length} questions · ${pagesCompleted} pages · ${completed.reduce((sum, item) => sum + item.paperCount, 0)} paper references saved.`;
+        $("#crawlProgress").value = totalPages;
+        $("#crawlProgressText").textContent = `${totalPages} / ${totalPages}`;
+        showToast(`Queue complete: ${queries.length} questions.`);
       }
     } catch (error) {
-      terminalError = error;
-      if (run?.id) {
-        try {
-          await SciSpaceDB.updateSearchRun(run.id, {
-            status: "failed",
-            completed_at: new Date().toISOString(),
-            errors: [{ message: error.message, at: new Date().toISOString() }]
-          });
-        } catch {
-          // Preserve the original error for display.
-        }
-      }
       $("#crawlStatus").textContent = "Collection failed.";
       $("#crawlDetail").textContent = error.message;
       showToast(error.message, true);
@@ -768,6 +842,296 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Core columns queue
+  // ---------------------------------------------------------------------------
+
+  function coreQueueCells(item) {
+    return item.papers.reduce((sum, paper) => sum + paper.keys.length, 0);
+  }
+
+  function renderCoreQueue() {
+    const list = $("#coreQueueList");
+    const summary = $("#coreQueueSummary");
+    const totalCells = coreQueue.reduce((sum, item) => sum + coreQueueCells(item), 0);
+    const stats = { pending: 0, running: 0, done: 0, failed: 0 };
+    coreQueue.forEach(item => { stats[item.status] = (stats[item.status] || 0) + 1; });
+
+    if (!coreQueue.length) {
+      summary.textContent = "Queue empty. Scan the saved runs to find missing core columns.";
+      list.innerHTML = "";
+    } else {
+      summary.textContent = `${coreQueue.length} run(s) queued · ${totalCells} missing cell(s) · ${stats.done} done · ${stats.pending + stats.running} waiting · ${stats.failed} interrupted`;
+      list.innerHTML = coreQueue.map(item => `
+        <li class="queue-item queue-${escapeHtml(item.status)}">
+          <div class="run-query" title="${escapeHtml(item.query)}">${escapeHtml(item.query)}</div>
+          <div class="run-meta">
+            <span>${escapeHtml(item.status)} · ${item.cells} cell(s)${item.unresolved ? ` · ${item.unresolved} unresolved` : ""}</span>
+            <span>${item.saved ? `${item.saved} saved · ` : ""}${item.error ? escapeHtml(item.error) : ""}</span>
+          </div>
+        </li>
+      `).join("");
+    }
+    $("#runCoreQueue").disabled = taskRunning || coreQueueRunning || !coreQueueHasPending();
+  }
+
+  // Scan every saved search run against the request_search_term index on
+  // columnData: a run is queued when any of its papers still lacks one of the
+  // first four generic columns for that run's question.
+  async function scanCoreQueue() {
+    if (taskRunning || coreQueueRunning) return;
+    $("#scanCoreQueue").disabled = true;
+    $("#queueStatus").textContent = "Scanning search runs against columnData…";
+    $("#queueDetail").textContent = "Looking up stored cells through the request_search_term index.";
+
+    try {
+      const runs = await loadRuns();
+      const cellsByTerm = new Map();
+      const queue = [];
+
+      for (const run of runs) {
+        const searchTerm = String(run.query || "").trim();
+        if (!searchTerm) continue;
+
+        let stored = cellsByTerm.get(searchTerm);
+        if (!stored) {
+          const rows = await SciSpaceDB.getColumnCellsByRequestTerm(searchTerm);
+          stored = new Set(
+            rows
+              .filter(row => CORE_COLUMN_KEYS.includes(row.key))
+              .map(row => `${row.unique_id}\u0000${row.key}`)
+          );
+          cellsByTerm.set(searchTerm, stored);
+        }
+
+        const ids = await SciSpaceDB.getUniqueIdsForRun(run.id);
+        const papers = [];
+        for (const uniqueId of ids) {
+          const keys = CORE_COLUMN_KEYS.filter(key => !stored.has(`${uniqueId}\u0000${key}`));
+          if (keys.length) papers.push({ uid: uniqueId, keys });
+        }
+        if (!papers.length) continue;
+
+        const entry = {
+          runId: run.id,
+          query: run.query,
+          searchTerm,
+          papers,
+          cells: 0,
+          saved: 0,
+          unresolved: 0,
+          status: "pending",
+          error: ""
+        };
+        entry.cells = coreQueueCells(entry);
+        queue.push(entry);
+      }
+
+      coreQueue = queue;
+      const totalCells = queue.reduce((sum, item) => sum + item.cells, 0);
+      $("#queueProgress").max = Math.max(totalCells, 1);
+      $("#queueProgress").value = 0;
+      $("#queueProgressText").textContent = `0 / ${totalCells}`;
+      $("#queueStatus").textContent = queue.length
+        ? `Queued ${queue.length} run(s) for ${totalCells} missing core cell(s).`
+        : "All search runs already have the core columns stored.";
+      $("#queueDetail").textContent = queue.length
+        ? "Press Run queue. A busy response (429/5xx/no response) waits 1 minute; 401/403 or another 4xx terminates the queue."
+        : "";
+      renderCoreQueue();
+    } catch (error) {
+      $("#queueStatus").textContent = "Scan failed.";
+      $("#queueDetail").textContent = error.message;
+      showToast(`Scan failed: ${error.message}`, true);
+    } finally {
+      $("#scanCoreQueue").disabled = taskRunning || coreQueueRunning;
+    }
+  }
+
+  function isBusyStatus(status) {
+    return status === null || status === undefined || status === 408 || status === 429 || status >= 500;
+  }
+
+  async function sleepWhileRunning(ms, chunk = 1000) {
+    let remaining = ms;
+    while (remaining > 0) {
+      if (stopRequested) return false;
+      const step = Math.min(chunk, remaining);
+      await sleep(step);
+      remaining -= step;
+    }
+    return !stopRequested;
+  }
+
+  // Column request for the core queue: busy responses (429, 5xx, no response)
+  // wait one minute and retry; any other error bubbles up so the caller can
+  // terminate the queue on 4xx.
+  async function coreColumnRequest(payload, delayMs) {
+    for (;;) {
+      if (stopRequested) throw new QueueStopError();
+      if (coreRequestCount > 0) await sleep(delayMs);
+      coreRequestCount += 1;
+      try {
+        return await callSciSpaceApi(COLUMN_DATA_ENDPOINT, payload);
+      } catch (error) {
+        if (stopRequested || /cancelled/i.test(error.message)) throw new QueueStopError();
+        const status = Number.isInteger(error.status) ? error.status : null;
+        if (!isBusyStatus(status)) throw error;
+        const label = status === null ? "no response" : `HTTP ${status}`;
+        $("#queueStatus").textContent = `SciSpace busy (${label}) — waiting 1 minute before retrying…`;
+        $("#queueDetail").textContent = "Press Stop to cancel; the queue retries automatically after the wait.";
+        const continued = await sleepWhileRunning(CORE_BUSY_WAIT_MS);
+        if (!continued) throw new QueueStopError();
+        $("#queueStatus").textContent = "Resuming after the 1 minute wait…";
+      }
+    }
+  }
+
+  async function saveCoreCells(entry, paper, cells) {
+    const rows = [...cells].map(([key, value]) => ({ uniqueId: paper.uid, key, searchTerm: entry.searchTerm, result: value }));
+    const saved = await SciSpaceDB.saveColumnResults(rows);
+    entry.saved += saved;
+    paper.keys = paper.keys.filter(key => !cells.has(key));
+    entry.cells = coreQueueCells(entry);
+    return saved;
+  }
+
+  async function runCoreQueue() {
+    if (taskRunning || coreQueueRunning) return;
+    const pendingEntries = coreQueue.filter(item => item.status === "pending");
+    if (!pendingEntries.length) return showToast("Nothing queued. Scan the saved runs first.", true);
+
+    try {
+      await getActiveSciSpaceTab();
+    } catch (error) {
+      setBadge("SciSpace tab required", "error");
+      return showToast(error.message, true);
+    }
+
+    const delayMs = safeDelay($("#columnDelay"));
+    stopRequested = false;
+    coreQueueRunning = true;
+    coreRequestCount = 0;
+    setTaskRunning(true);
+
+    const totalCells = pendingEntries.reduce((sum, item) => sum + item.cells, 0);
+    let resolvedCells = 0;
+    let currentEntry = null;
+    let failure = null;
+    let stopped = false;
+
+    const progress = () => {
+      $("#queueProgress").value = Math.min(resolvedCells, Math.max(totalCells, 1));
+      $("#queueProgressText").textContent = `${resolvedCells} / ${totalCells}`;
+    };
+
+    $("#queueProgress").max = Math.max(totalCells, 1);
+    $("#queueProgress").value = 0;
+    $("#queueProgressText").textContent = `0 / ${totalCells}`;
+    renderCoreQueue();
+
+    try {
+      for (const entry of pendingEntries) {
+        if (stopRequested) break;
+        currentEntry = entry;
+        entry.status = "running";
+        entry.error = "";
+        renderCoreQueue();
+        $("#queueStatus").textContent = `Core columns: ${shortQuery(entry.query, 48)}`;
+        $("#queueDetail").textContent = `${entry.papers.length} paper(s) · ${entry.cells} missing cell(s)`;
+
+        for (const paper of entry.papers) {
+          if (stopRequested) throw new QueueStopError();
+          if (!paper.keys.length) continue;
+          $("#queueDetail").textContent = `${paper.uid} · ${paper.keys.length} column(s) missing`;
+
+          if (paper.keys.length >= 2 && coreBatchSupported !== false) {
+            const field = CORE_BATCH_SHAPES[coreBatchShapeIndex];
+            try {
+              const response = await coreColumnRequest(
+                { [field]: [...paper.keys], unique_ids: [paper.uid], ...columnRequestBase(entry.searchTerm) },
+                delayMs
+              );
+              const cells = SciSpaceDB.extractColumnCells(response, paper.uid, paper.keys);
+              if (cells.size >= 2) {
+                coreBatchSupported = true;
+                coreEmptyBatchRuns = 0;
+              } else if (cells.size === 0) {
+                coreEmptyBatchRuns += 1;
+                if (coreEmptyBatchRuns >= 3) coreBatchSupported = false;
+                else if (coreBatchShapeIndex < CORE_BATCH_SHAPES.length - 1) coreBatchShapeIndex += 1;
+              }
+              if (cells.size) {
+                resolvedCells += await saveCoreCells(entry, paper, cells);
+                progress();
+              }
+            } catch (error) {
+              if (error instanceof QueueStopError) throw error;
+              const status = Number.isInteger(error.status) ? error.status : null;
+              // 400/422 means this endpoint rejects the multi-column payload.
+              if (status === 400 || status === 422) {
+                coreBatchShapeIndex += 1;
+                if (coreBatchShapeIndex >= CORE_BATCH_SHAPES.length) coreBatchSupported = false;
+              } else {
+                throw error;
+              }
+            }
+          }
+
+          for (const key of [...paper.keys]) {
+            if (stopRequested) throw new QueueStopError();
+            const response = await coreColumnRequest(
+              { key, unique_ids: [paper.uid], ...columnRequestBase(entry.searchTerm) },
+              delayMs
+            );
+            const cells = SciSpaceDB.extractColumnCells(response, paper.uid, [key]);
+            if (cells.has(key)) {
+              resolvedCells += await saveCoreCells(entry, paper, cells);
+            } else {
+              entry.unresolved += 1;
+              paper.keys = paper.keys.filter(item => item !== key);
+              entry.cells = coreQueueCells(entry);
+            }
+            progress();
+          }
+        }
+
+        entry.status = "done";
+        entry.error = entry.unresolved ? `${entry.unresolved} cell(s) returned no value` : "";
+        renderCoreQueue();
+      }
+    } catch (error) {
+      if (error instanceof QueueStopError || stopRequested) stopped = true;
+      else failure = error;
+    }
+
+    if (currentEntry && currentEntry.status === "running") {
+      currentEntry.status = "pending";
+      currentEntry.error = failure ? failure.message : "";
+    }
+    coreQueueRunning = false;
+    setTaskRunning(false);
+
+    if (failure) {
+      const status = Number.isInteger(failure.status) ? failure.status : null;
+      const codeText = status ? `HTTP ${status}` : "API error";
+      $("#queueStatus").textContent = `Queue terminated (${codeText}).`;
+      $("#queueDetail").textContent = `${failure.message} · ${resolvedCells} of ${totalCells} cells saved. Fix the SciSpace session, then press Run queue to resume.`;
+      showToast(`Queue terminated: ${failure.message}`, true);
+    } else if (stopped) {
+      $("#queueStatus").textContent = "Core queue stopped by user.";
+      $("#queueDetail").textContent = `${resolvedCells} of ${totalCells} cells saved. Remaining entries stay queued.`;
+      showToast("Core queue stopped. Saved cells are stored.");
+    } else {
+      $("#queueStatus").textContent = `Queue complete: ${pendingEntries.length} run(s).`;
+      $("#queueDetail").textContent = `${resolvedCells} of ${totalCells} cells saved.`;
+      showToast(`Core queue complete: ${resolvedCells} cells saved.`);
+    }
+
+    renderCoreQueue();
+    await refreshDatabase();
+  }
+
+  // ---------------------------------------------------------------------------
   // Database tab
   // ---------------------------------------------------------------------------
 
@@ -871,12 +1235,15 @@
       updateColumnSelectionCount();
     });
     $("#refreshDatabase").addEventListener("click", refreshDatabase);
+    $("#scanCoreQueue").addEventListener("click", scanCoreQueue);
+    $("#runCoreQueue").addEventListener("click", runCoreQueue);
     $("#exportBackup").addEventListener("click", exportDatabase);
     $("#importFile").addEventListener("change", () => { $("#importBackup").disabled = !$("#importFile").files?.length; });
     $("#importBackup").addEventListener("click", importDatabase);
     $("#clearDatabase").addEventListener("click", clearDatabase);
 
     updateColumnStrategyHint();
+    renderCoreQueue();
 
     try {
       await refreshDatabase();

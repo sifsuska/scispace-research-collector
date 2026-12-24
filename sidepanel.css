@@ -99,6 +99,12 @@ h3 { margin: 0; font-size: 12px; }
 .run-actions { display: flex; justify-content: flex-end; margin-top: 6px; }
 .run-rerun { font-size: 9px; }
 .run-delta { margin-top: 5px; color: var(--amber); font-size: 9px; }
+.queue-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+.queue-item { padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fcfdff; }
+.queue-item.queue-running { border-color: #8aa9ef; }
+.queue-item.queue-pending { border-style: dashed; }
+.queue-item.queue-failed { border-color: #efc9c9; }
+.queue-item .run-meta span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-label { margin-top: 15px; }
 input[type="file"] { padding: 7px; font-size: 10px; }
 .checkbox-line { display: flex; align-items: center; gap: 7px; margin: 10px 1px; color: #4f5d70; font-size: 10px; }

@@ -717,6 +717,18 @@
     return rows.map(row => row.id).filter(Boolean);
   }
 
+  // Rows whose request_search_term matches the supplied term, via the
+  // request_search_term index (used to detect questions missing core columns).
+  async function getColumnCellsByRequestTerm(searchTerm) {
+    const term = typeof searchTerm === "string" ? searchTerm : "";
+    if (!term) return [];
+    const db = await openDB();
+    const tx = db.transaction("columnData", "readonly");
+    const store = tx.objectStore("columnData");
+    if (!store.indexNames.contains("request_search_term")) return [];
+    return requestToPromise(store.index("request_search_term").getAll(term));
+  }
+
   // ---------------------------------------------------------------------------
   // Generic store helpers
   // ---------------------------------------------------------------------------
@@ -870,6 +882,7 @@
     saveColumnResults,
     saveColumnResult,
     getStoredColumnCellIds,
+    getColumnCellsByRequestTerm,
     getAllFromStore,
     getLatestRun,
     getCounts,

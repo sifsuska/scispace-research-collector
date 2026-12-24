@@ -31,19 +31,8 @@
         </div>
         <span class="step-tag">Sequential</span>
       </div>
-      <label class="field-label" for="searchQuery">Research query</label>
-      <textarea id="searchQuery" rows="4" placeholder="Enter the same query you use in SciSpace search…">How does the Segment Anything Model 3 improve segmentation accuracy compared to its predecessors?</textarea>
-
-      <div class="field-grid two-col">
-        <div>
-          <label class="field-label" for="pageStart">First page</label>
-          <input id="pageStart" type="number" min="1" max="10" value="1">
-        </div>
-        <div>
-          <label class="field-label" for="pageEnd">Last page</label>
-          <input id="pageEnd" type="number" min="1" max="10" value="10">
-        </div>
-      </div>
+      <label class="field-label" for="searchQuery">Research queries — one question per line</label>
+      <textarea id="searchQuery" rows="6" placeholder="Enter one SciSpace query per line; each line is crawled across pages 1–10…">How does the Segment Anything Model 3 improve segmentation accuracy compared to its predecessors?</textarea>
 
       <div class="field-grid two-col">
         <div>
@@ -60,8 +49,8 @@
       </div>
 
       <div class="notice notice-info">
-        <strong>Rate limit safeguard</strong>
-        <span>Pages are requested one at a time. The delay cannot be set below 2,000 ms. Running the same query again refreshes that query's run instead of creating a duplicate.</span>
+        <strong>Queue and rate limit</strong>
+        <span>Each non-empty line is one question; duplicate lines are ignored. Every question is crawled across pages 1–10 (the SciSpace login API limit), one request at a time. Running the same question again refreshes that question's run instead of creating a duplicate.</span>
       </div>
 
       <div class="button-row">
@@ -142,6 +131,25 @@
         <div id="columnDetail" class="muted small">One request per paper covers all selected columns; missing cells are retried individually.</div>
       </div>
       <p class="small muted footnote">The column API is called sequentially. A missing value is not treated as a successful result.</p>
+
+      <div class="subsection-heading separated">
+        <h3>Core columns queue</h3>
+      </div>
+      <p class="muted small">Scans every saved search run for papers that do not yet have any of the first four columns (Insights, TL;DR, Conclusions, Results), matched through the <code>request_search_term</code> index on <code>columnData</code>, and queues the missing cells.</p>
+
+      <div class="button-row">
+        <button id="scanCoreQueue" class="button button-secondary" type="button">Scan runs &amp; queue missing</button>
+        <button id="runCoreQueue" class="button button-primary" type="button" disabled>Run queue</button>
+      </div>
+
+      <div id="coreQueueSummary" class="muted small">Queue empty. Scan the saved runs to find missing core columns.</div>
+      <ul id="coreQueueList" class="queue-list"></ul>
+
+      <div class="progress-card">
+        <div class="progress-topline"><span id="queueStatus">Queue idle.</span><strong id="queueProgressText">0 / 0</strong></div>
+        <progress id="queueProgress" value="0" max="0"></progress>
+        <div id="queueDetail" class="muted small">A busy SciSpace response (HTTP 429, 5xx or no response) waits 1 minute before retrying; a 401, 403 or other 4xx response terminates the queue.</div>
+      </div>
     </section>
 
     <section id="tab-database" class="tab-panel">

@@ -5,10 +5,12 @@ A Chrome Manifest V3 extension that opens a side panel only on `https://scispace
 ## Features
 
 - Tab-specific Chrome side panel, disabled outside SciSpace.
-- Sequential vector search for pages 1–10 (or a smaller selected range).
-- Minimum 2,000 ms delay between API requests.
+- Sequential vector search for pages 1–10. The SciSpace login API only serves pages 1–10, so every question is crawled across that full range automatically.
+- Multi-line query queue: each non-empty line in the query box is one question; duplicates (after normalization) are ignored, and questions are crawled one after another.
+- Minimum 500 ms delay between API requests.
 - One `searchRuns` record per exact query (text, language and model variant). Running or re-running the same query refreshes that record instead of creating a duplicate.
 - Re-run from the Database tab; the previous and new paper lists are compared and the delta (`added` / `removed`) is stored on the run.
+- Core columns queue: scans every saved search run against the `request_search_term` index on `columnData` and queues runs that still lack any of the first four columns (Insights, TL;DR, Conclusions, Results) for any of their papers. Busy responses (429, 5xx, no response) wait 1 minute and retry; 401, 403 or another 4xx response terminates the queue with the remaining entries still queued.
 - Normalized `papers` and `authors` records based on the supplied header definitions.
 - Original vector-search response saved in `vectorPages` for future reprocessing.
 - Search-run metadata and page-to-paper relationships; a page snapshot is replaced when it is re-fetched.
@@ -34,19 +36,18 @@ The extension requires Chrome 116 or newer for the tab-specific side panel workf
 
 ## Workflow
 
-### 1. Collect or re-run a query
+### 1. Collect or re-run queries
 
-- Enter a query.
-- Select the page range. The maximum page is 10.
-- Keep the delay at 2,000 ms or increase it.
-- Click **Start page crawl**.
-- Requests run sequentially. Each completed page is saved before the next page is requested.
+- Enter one question per line in the query box.
+- Keep the delay at 500 ms or increase it.
+- Click **Start page crawl**. Blank lines are skipped and duplicate lines are collapsed, then each question is queued in order.
+- Requests run sequentially. Every question is crawled across pages 1–10 (the login API limit); each completed page is saved before the next page is requested.
 
 The request body uses the supplied vector-search parameters: `page`, `q`, `language`, and `model_variant`.
 
-The run is keyed by the query text (normalized), language and model variant. Starting the same query again is a re-run: the existing run is refreshed, `run_count` is incremented, and each re-fetched page replaces its previous snapshot. Vector search can return a slightly different list, so after a re-run the status line reports how many papers were added or dropped. Pages outside the selected range are removed from the run.
+The run is keyed by the query text (normalized), language and model variant. Starting the same query again is a re-run: the existing run is refreshed, `run_count` is incremented, and each re-fetched page replaces its previous snapshot. Vector search can return a slightly different list, so after a re-run the status line reports how many papers were added or dropped. Pages outside 1–10 are removed from the run.
 
-To re-run a different stored query, open **Database**, then click **Re-run search** on its run card. The form is filled with that run's query, language and page range, and the refresh starts immediately.
+To re-run a different stored query, open **Database**, then click **Re-run search** on its run card. The form is filled with that run's query and language, and the refresh starts immediately.
 
 ### 2. Retrieve generic columns
 
@@ -60,7 +61,17 @@ To re-run a different stored query, open **Database**, then click **Re-run searc
 
 If SciSpace rejects the multi-column payload, the collector tries the equivalent `key: [...]` spelling on the same paper, and if that is rejected too it finishes the run with single-column requests. Either way the status line reports which fallback was used. Column results are keyed by paper and column only; the search term is stored as request context (`request_search_term`). Any ID absent from a bulk result, including IDs in `not_found`, is retried individually. All requests are sequential and separated by the configured delay.
 
-### 3. Export and restore
+### 3. Backfill the core columns queue
+
+The **Core columns queue** (at the bottom of the **22 Columns** tab) keeps the first four generic columns complete for every saved search run: Insights (`insights`), TL;DR (`tldr`), Conclusions (`conclusions`) and Results (`results`).
+
+- Click **Scan runs & queue missing**. For each `searchRuns` record, its query is looked up in the `request_search_term` index on `columnData`. A run is queued when any of its papers has no stored cell for one or more of the four core keys; the list shows each queued run with its missing cell count.
+- Click **Run queue**. Missing cells are requested in batches of up to four keys per paper, with single-column fallback if the multi-column payload is rejected.
+- On a busy response (HTTP 429, any 5xx, timeout, or no response) the queue shows a waiting message, waits 1 minute, and retries the same request. Press **Stop** to cancel during the wait.
+- On 401, 403 or any other 4xx response the queue terminates immediately: the interrupted run returns to pending, the status line names the HTTP code, and remaining entries stay queued so the queue can be resumed after the SciSpace session is fixed.
+- Completed cells are saved to `columnData` with the run's query as `request_search_term`, so a re-scan only queues what is still missing.
+
+### 4. Export and restore
 
 - Open **Database**.
 - Click **Export database JSON** to save a complete backup.
