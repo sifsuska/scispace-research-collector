@@ -18,8 +18,8 @@
 
   <nav class="tabs" aria-label="Collector sections">
     <button class="tab-button active" data-tab="collect" type="button">Collect</button>
-    <button class="tab-button" data-tab="columns" type="button">22 Columns</button>
     <button class="tab-button" data-tab="insights" type="button">Global Insight</button>
+    <button class="tab-button" data-tab="columns" type="button">AI Columns</button>
     <button class="tab-button" data-tab="database" type="button">Database</button>
   </nav>
 
@@ -66,11 +66,56 @@
       </div>
     </section>
 
+    <section id="tab-insights" class="tab-panel">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">02 / GLOBAL INSIGHT</p>
+          <h2>Global insight per question</h2>
+        </div>
+        <span class="step-tag">Top 5 papers</span>
+      </div>
+      <div class="notice notice-info compact-notice">
+        SciSpace's global insight summarises the first five papers of a search run. Only the returned <code>global_insight</code> text and the citation map (footnote number to paper) from <code>context_map</code> are stored; no other response fields are kept and citations are never inferred.
+      </div>
+
+      <label class="field-label" for="insightRunSelect">Search run</label>
+      <select id="insightRunSelect" disabled>
+        <option value="">No search run yet — collect a query first</option>
+      </select>
+
+      <label class="field-label" for="insightQuery">Query (from the selected run)</label>
+      <textarea id="insightQuery" rows="2" readonly placeholder="Selected run's query appears here"></textarea>
+
+      <div class="field-grid two-col">
+        <div>
+          <label class="field-label" for="insightDelay">Delay between requests</label>
+          <div class="input-suffix"><input id="insightDelay" type="number" min="500" step="500" value="500"><span>ms</span></div>
+        </div>
+      </div>
+
+      <div class="button-row">
+        <button id="fetchInsight" class="button button-primary" type="button">Fetch global insight</button>
+        <button id="fetchMissingInsights" class="button button-secondary" type="button">Fetch all missing runs</button>
+      </div>
+
+      <div class="progress-card">
+        <div class="progress-topline"><span id="insightStatus">Ready.</span><strong id="insightProgressText">0 / 0</strong></div>
+        <progress id="insightProgress" value="0" max="0"></progress>
+        <div id="insightDetail" class="muted small">A busy response (429/5xx/no response) waits 1 minute; 401/403 or another 4xx stops the batch.</div>
+      </div>
+
+      <div class="subsection-heading separated">
+        <h3>Stored global insights</h3>
+        <button id="refreshInsights" class="text-button" type="button">Refresh</button>
+      </div>
+      <div id="insightList" class="insight-list"><p class="muted small">No global insight stored yet.</p></div>
+    </section>
+
     <section id="tab-columns" class="tab-panel">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">02 / GENERIC COLUMNS</p>
-          <h2>Retrieve paper analysis</h2>
+          <p class="eyebrow">03 / GENERIC COLUMNS</p>
+          <h2>Retrieve additional paper analysis with AI</h2>
         </div>
         <span class="step-tag">Per paper</span>
       </div>
@@ -153,55 +198,12 @@
       </div>
     </section>
 
-    <section id="tab-insights" class="tab-panel">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">03 / GLOBAL INSIGHT</p>
-          <h2>Global insight per question</h2>
-        </div>
-        <span class="step-tag">Top 5 papers</span>
-      </div>
-      <div class="notice notice-info compact-notice">
-        SciSpace's global insight summarises the first five papers of a search run. Only the returned <code>global_insight</code> text and the citation map (footnote number to paper) from <code>context_map</code> are stored; no other response fields are kept and citations are never inferred.
-      </div>
 
-      <label class="field-label" for="insightRunSelect">Search run</label>
-      <select id="insightRunSelect" disabled>
-        <option value="">No search run yet — collect a query first</option>
-      </select>
-
-      <label class="field-label" for="insightQuery">Query (from the selected run)</label>
-      <textarea id="insightQuery" rows="2" readonly placeholder="Selected run's query appears here"></textarea>
-
-      <div class="field-grid two-col">
-        <div>
-          <label class="field-label" for="insightDelay">Delay between requests</label>
-          <div class="input-suffix"><input id="insightDelay" type="number" min="500" step="500" value="500"><span>ms</span></div>
-        </div>
-      </div>
-
-      <div class="button-row">
-        <button id="fetchInsight" class="button button-primary" type="button">Fetch global insight</button>
-        <button id="fetchMissingInsights" class="button button-secondary" type="button">Fetch all missing runs</button>
-      </div>
-
-      <div class="progress-card">
-        <div class="progress-topline"><span id="insightStatus">Ready.</span><strong id="insightProgressText">0 / 0</strong></div>
-        <progress id="insightProgress" value="0" max="0"></progress>
-        <div id="insightDetail" class="muted small">A busy response (429/5xx/no response) waits 1 minute; 401/403 or another 4xx stops the batch.</div>
-      </div>
-
-      <div class="subsection-heading separated">
-        <h3>Stored global insights</h3>
-        <button id="refreshInsights" class="text-button" type="button">Refresh</button>
-      </div>
-      <div id="insightList" class="insight-list"><p class="muted small">No global insight stored yet.</p></div>
-    </section>
 
     <section id="tab-database" class="tab-panel">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">04 / LOCAL STORAGE</p>
+          <p class="eyebrow">04 / BACK-UP</p>
           <h2>Database & backup</h2>
         </div>
         <span class="step-tag">IndexedDB</span>

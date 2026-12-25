@@ -1200,7 +1200,7 @@
       }).join("");
       return `
         <article class="insight-card">
-          <div class="run-query" title="${escapeHtml(record.query)}">${escapeHtml(record.query)}</div>
+          <div class="run-query" title="${escapeHtml(record.query)}"><h1>${escapeHtml(record.query)}</h1></div>
           <div class="run-meta">
             <span>${Array.isArray(record.paper_unique_ids) ? record.paper_unique_ids.length : 0} paper(s) requested · ${numbers.length} citation(s)</span>
             <span>${escapeHtml(formatDate(record.fetched_at))}</span>
