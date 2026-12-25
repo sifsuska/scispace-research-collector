@@ -2,7 +2,7 @@
   "use strict";
 
   const DB_NAME = "SciSpaceResearchCollector";
-  const DB_VERSION = 4;
+  const DB_VERSION = 5;
   const QUERY_KEY_PREFIX = "q_";
   const STORE_NAMES = [
     "papers",
@@ -12,6 +12,9 @@
     "vectorPages",
     "columnData",
     "globalInsights",
+    "zoteroLibraries",
+    "zoteroCollections",
+    "zoteroItems",
     "meta"
   ];
 
@@ -459,6 +462,26 @@
           store.createIndex("fetched_at", "fetched_at", { unique: false });
         }
 
+        if (!db.objectStoreNames.contains("zoteroLibraries")) {
+          const store = db.createObjectStore("zoteroLibraries", { keyPath: "id" });
+          store.createIndex("name", "name", { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains("zoteroCollections")) {
+          const store = db.createObjectStore("zoteroCollections", { keyPath: "id" });
+          store.createIndex("run_id", "run_id", { unique: false });
+          store.createIndex("library_id", "library_id", { unique: false });
+          store.createIndex("collection_key", "collection_key", { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains("zoteroItems")) {
+          const store = db.createObjectStore("zoteroItems", { keyPath: "id" });
+          store.createIndex("unique_id", "unique_id", { unique: false });
+          store.createIndex("doi", "doi", { unique: false });
+          store.createIndex("library_id", "library_id", { unique: false });
+          store.createIndex("key", "key", { unique: false });
+        }
+
         if (oldVersion > 0 && oldVersion < 3) {
           migrateRunsToQueryKeys(transaction);
         }
@@ -807,6 +830,166 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Zotero integration
+  // ---------------------------------------------------------------------------
+
+  // DOIs are matched case-insensitively and without URL/doi: prefixes, the
+  // same way Zotero stores and queries them.
+  function normalizeZoteroDoi(value) {
+    return String(value ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\/(dx\.)?doi\.org\//, "")
+      .replace(/^doi:\s*/, "")
+      .replace(/\s+/g, "");
+  }
+
+  function zoteroCollectionId(libraryId, runId) {
+    return JSON.stringify([String(libraryId), String(runId)]);
+  }
+
+  function zoteroItemId(libraryId, uniqueId) {
+    return JSON.stringify([String(libraryId), String(uniqueId)]);
+  }
+
+  async function getMetaValue(key) {
+    const db = await openDB();
+    const tx = db.transaction("meta", "readonly");
+    const done = transactionToPromise(tx);
+    const row = await requestToPromise(tx.objectStore("meta").get(key));
+    await done;
+    return row ? row.value : null;
+  }
+
+  async function setMetaValue(key, value) {
+    if (!key) throw new Error("A meta key is required.");
+    const db = await openDB();
+    const tx = db.transaction("meta", "readwrite");
+    const done = transactionToPromise(tx);
+    if (value === null || value === undefined) tx.objectStore("meta").delete(key);
+    else tx.objectStore("meta").put({ key, value });
+    await done;
+  }
+
+  async function getZoteroApiKey() {
+    const value = await getMetaValue("zotero_api_key");
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  }
+
+  async function saveZoteroApiKey(value) {
+    const trimmed = String(value ?? "").trim();
+    if (!trimmed) throw new Error("A Zotero API key is required.");
+    await setMetaValue("zotero_api_key", trimmed);
+    return trimmed;
+  }
+
+  async function clearZoteroApiKey() {
+    await setMetaValue("zotero_api_key", null);
+  }
+
+  async function getZoteroLibraries() {
+    const rows = await getAllFromStore("zoteroLibraries");
+    rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+    return rows;
+  }
+
+  async function replaceZoteroLibraries(rows) {
+    const list = Array.isArray(rows) ? rows.filter(row => row?.id) : [];
+    const db = await openDB();
+    const tx = db.transaction("zoteroLibraries", "readwrite");
+    const done = transactionToPromise(tx);
+    const store = tx.objectStore("zoteroLibraries");
+    store.clear();
+    list.forEach(row => store.put({ ...row, id: String(row.id) }));
+    await done;
+    return list.length;
+  }
+
+  async function saveZoteroLibrary(row) {
+    if (!row?.id) throw new Error("A Zotero library needs an id.");
+    const db = await openDB();
+    const tx = db.transaction("zoteroLibraries", "readwrite");
+    const done = transactionToPromise(tx);
+    tx.objectStore("zoteroLibraries").put({ ...row, id: String(row.id) });
+    await done;
+    return row;
+  }
+
+  async function getZoteroCollections() {
+    const rows = await getAllFromStore("zoteroCollections");
+    rows.sort((a, b) => String(b.fetched_at || "").localeCompare(String(a.fetched_at || "")));
+    return rows;
+  }
+
+  async function getZoteroCollection(libraryId, runId) {
+    const db = await openDB();
+    const tx = db.transaction("zoteroCollections", "readonly");
+    const done = transactionToPromise(tx);
+    const row = await requestToPromise(
+      tx.objectStore("zoteroCollections").get(zoteroCollectionId(libraryId, runId))
+    );
+    await done;
+    return row || null;
+  }
+
+  async function saveZoteroCollection(row) {
+    if (!row?.library_id || !row?.run_id || !row?.collection_key) {
+      throw new Error("A Zotero collection needs library_id, run_id and collection_key.");
+    }
+    const record = {
+      ...row,
+      library_id: String(row.library_id),
+      id: zoteroCollectionId(row.library_id, row.run_id)
+    };
+    const db = await openDB();
+    const tx = db.transaction("zoteroCollections", "readwrite");
+    const done = transactionToPromise(tx);
+    tx.objectStore("zoteroCollections").put(record);
+    await done;
+    return record;
+  }
+
+  async function deleteZoteroCollection(libraryId, runId) {
+    const db = await openDB();
+    const tx = db.transaction("zoteroCollections", "readwrite");
+    const done = transactionToPromise(tx);
+    tx.objectStore("zoteroCollections").delete(zoteroCollectionId(libraryId, runId));
+    await done;
+  }
+
+  async function getZoteroItems() {
+    return getAllFromStore("zoteroItems");
+  }
+
+  async function getZoteroItemsByLibrary(libraryId) {
+    const rows = await getAllFromStore("zoteroItems");
+    return rows.filter(row => String(row.library_id) === String(libraryId));
+  }
+
+  // One row per [library, paper unique_id]: stores the Zotero item key and
+  // the DOI that matched, so items can be updated later from the extension.
+  async function saveZoteroItems(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) return 0;
+    const db = await openDB();
+    const tx = db.transaction("zoteroItems", "readwrite");
+    const done = transactionToPromise(tx);
+    const store = tx.objectStore("zoteroItems");
+    let saved = 0;
+    for (const row of list) {
+      if (!row?.library_id || !row?.unique_id || !row?.key) continue;
+      store.put({
+        ...row,
+        library_id: String(row.library_id),
+        id: zoteroItemId(row.library_id, row.unique_id)
+      });
+      saved += 1;
+    }
+    await done;
+    return saved;
+  }
+
+  // ---------------------------------------------------------------------------
   // Generic store helpers
   // ---------------------------------------------------------------------------
 
@@ -840,9 +1023,11 @@
   async function exportBackup() {
     const stores = {};
     for (const name of STORE_NAMES) stores[name] = await getAllFromStore(name);
+    // The Zotero API key is a secret and never leaves the browser in a backup.
+    stores.meta = (Array.isArray(stores.meta) ? stores.meta : []).filter(row => row?.key !== "zotero_api_key");
     return {
       format: "scispace-research-collector-backup",
-      format_version: 4,
+      format_version: 5,
       exported_at: new Date().toISOString(),
       database_name: DB_NAME,
       stores
@@ -924,8 +1109,20 @@
       if (row?.run_id) tx.objectStore("globalInsights").put(row);
     }
 
+    for (const name of ["zoteroLibraries", "zoteroCollections", "zoteroItems"]) {
+      const rows = Array.isArray(incoming[name]) ? incoming[name] : [];
+      const store = tx.objectStore(name);
+      for (const row of rows) {
+        if (!row?.id) continue;
+        if (name === "zoteroCollections" && !row.collection_key) continue;
+        if (name === "zoteroItems" && (!row.key || !row.unique_id)) continue;
+        store.put(row);
+      }
+    }
+
     for (const row of (Array.isArray(incoming.meta) ? incoming.meta : [])) {
       if (!row?.key) continue;
+      if (row.key === "zotero_api_key") continue;
       if (row.key === "latest_run_id" && runConsolidated.idByOldId.has(row.value)) {
         tx.objectStore("meta").put({ ...row, value: runConsolidated.idByOldId.get(row.value) });
       } else {
@@ -968,6 +1165,24 @@
     saveGlobalInsight,
     getGlobalInsight,
     getPapersByIds,
+    normalizeZoteroDoi,
+    zoteroCollectionId,
+    zoteroItemId,
+    getMetaValue,
+    setMetaValue,
+    getZoteroApiKey,
+    saveZoteroApiKey,
+    clearZoteroApiKey,
+    getZoteroLibraries,
+    replaceZoteroLibraries,
+    saveZoteroLibrary,
+    getZoteroCollections,
+    getZoteroCollection,
+    saveZoteroCollection,
+    deleteZoteroCollection,
+    getZoteroItems,
+    getZoteroItemsByLibrary,
+    saveZoteroItems,
     getAllFromStore,
     getLatestRun,
     getCounts,

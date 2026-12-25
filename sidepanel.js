@@ -29,6 +29,9 @@
   const BULK_COLUMNS_ENDPOINT = "/api/paper-info/columns/bulk-data";
   const COLUMN_DATA_ENDPOINT = "/api/paper-info/columns/data";
   const GLOBAL_INSIGHTS_ENDPOINT = "/api/paper-info/global-insights";
+  const ZOTERO_API_BASE = "https://api.zotero.org";
+  const ZOTERO_PAGE_SIZE = 100;
+  const ZOTERO_DEFAULT_BACKOFF_MS = 60000;
 
   const $ = selector => document.querySelector(selector);
   const $$ = selector => [...document.querySelectorAll(selector)];
@@ -48,9 +51,24 @@
   let coreRequestCount = 0;
   let insightRunning = false;
 
+  let zoteroAbortController = null;
+  let zoteroLastRequestAt = 0;
+  let zoteroLibrariesCache = [];
+  let zoteroCollectionsCache = [];
+  let zoteroDoiRenderToken = 0;
+
   class QueueStopError extends Error {
     constructor() {
       super("Queue stopped.");
+    }
+  }
+
+  class ZoteroApiError extends Error {
+    constructor(message, status = null, data = null) {
+      super(message);
+      this.name = "ZoteroApiError";
+      this.status = status;
+      this.data = data;
     }
   }
 
@@ -96,6 +114,9 @@
     $("#runCoreQueue").disabled = value || coreQueueRunning || !coreQueueHasPending();
     $("#fetchInsight").disabled = value;
     $("#fetchMissingInsights").disabled = value;
+    $$(".zotero-action").forEach(button => { button.disabled = value; });
+    $("#stopZoteroTask").disabled = !value;
+    $("#clearZoteroKey").disabled = value || $("#zoteroKeyStatus")?.dataset.saved !== "true";
     $$(".run-rerun").forEach(button => { button.disabled = value; });
   }
 
@@ -158,8 +179,12 @@
     stopRequested = true;
     $("#crawlStatus").textContent = "Stopping after the current request…";
     $("#columnStatus").textContent = "Stopping after the current request…";
+    $("#zoteroStatus").textContent = "Stopping after the current request…";
     if (coreQueueRunning) $("#queueStatus").textContent = "Stopping after the current request…";
     if (insightRunning) $("#insightStatus").textContent = "Stopping after the current request…";
+    if (zoteroAbortController) {
+      try { zoteroAbortController.abort(); } catch { /* already finished */ }
+    }
     const active = activeApiRequest;
     if (active) {
       try {
@@ -176,7 +201,7 @@
   function setTab(tabName) {
     $$(".tab-button").forEach(button => button.classList.toggle("active", button.dataset.tab === tabName));
     $$(".tab-panel").forEach(panel => panel.classList.toggle("active", panel.id === `tab-${tabName}`));
-    if (tabName === "database" || tabName === "insights") void refreshDatabase();
+    if (tabName === "database" || tabName === "insights" || tabName === "zotero") void refreshDatabase();
   }
 
   function renderColumnChecklist() {
@@ -1329,6 +1354,919 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Zotero
+  // ---------------------------------------------------------------------------
+
+  function zoteroNumberOrNull(value) {
+    const parsed = Number.parseInt(value, 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  // Interruptible sleep: Stop aborts the HTTP request and breaks the wait too.
+  async function zoteroSleep(ms) {
+    const end = Date.now() + Math.max(0, ms);
+    while (Date.now() < end) {
+      if (stopRequested) throw new QueueStopError();
+      await sleep(Math.min(400, end - Date.now()));
+    }
+    if (stopRequested) throw new QueueStopError();
+  }
+
+  async function zoteroPace(delayMs) {
+    if (!delayMs) return;
+    const wait = zoteroLastRequestAt + delayMs - Date.now();
+    if (wait > 0) await zoteroSleep(wait);
+    zoteroLastRequestAt = Date.now();
+  }
+
+  // All Zotero traffic goes through here: API key + v3 headers, spacing between
+  // requests, Retry-After/backoff on 429/503, and abort on Stop.
+  async function zoteroRequest(apiKey, path, options = {}) {
+    const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : 0;
+    const retryLimit = Number.isFinite(options.retryLimit) ? options.retryLimit : 5;
+    for (let attempt = 0; attempt < retryLimit; attempt += 1) {
+      if (stopRequested) throw new QueueStopError();
+      await zoteroPace(delayMs);
+      if (stopRequested) throw new QueueStopError();
+
+      const controller = new AbortController();
+      zoteroAbortController = controller;
+      let response;
+      try {
+        response = await fetch(`${ZOTERO_API_BASE}${path}`, {
+          method: options.method || "GET",
+          headers: {
+            "Zotero-API-Key": apiKey,
+            "Zotero-API-Version": "3",
+            ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
+            ...(options.headers || {})
+          },
+          body: options.body === undefined ? undefined : JSON.stringify(options.body),
+          signal: controller.signal
+        });
+      } catch (error) {
+        if (error?.name === "AbortError" || stopRequested) throw new QueueStopError();
+        if (attempt >= retryLimit - 1) {
+          throw new Error(`Could not reach api.zotero.org: ${error?.message || String(error)}`);
+        }
+        $("#zoteroDetail").textContent = `Network error — retrying (${attempt + 1}/${retryLimit})…`;
+        await zoteroSleep(Math.max(2000, delayMs));
+        continue;
+      } finally {
+        if (zoteroAbortController === controller) zoteroAbortController = null;
+      }
+
+      if (response.status === 429 || response.status === 503) {
+        const retryAfter = Number.parseInt(response.headers.get("Retry-After") || "", 10);
+        const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 5 * 60 * 1000)
+          : ZOTERO_DEFAULT_BACKOFF_MS;
+        $("#zoteroStatus").textContent = `Zotero is busy (HTTP ${response.status}); waiting…`;
+        $("#zoteroDetail").textContent = `Retrying in ${Math.ceil(waitMs / 1000)} seconds. Press Stop to cancel.`;
+        await zoteroSleep(waitMs);
+        continue;
+      }
+
+      const text = await response.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch { data = null; }
+      }
+
+      if (!response.ok) {
+        const detail = data?.message || data?.error || `HTTP ${response.status}`;
+        throw new ZoteroApiError(`Zotero API: ${detail}`, response.status, data);
+      }
+
+      return {
+        data,
+        status: response.status,
+        version: zoteroNumberOrNull(response.headers.get("Last-Modified-Version")),
+        totalResults: zoteroNumberOrNull(response.headers.get("Total-Results"))
+      };
+    }
+    throw new Error("Zotero request retry limit reached.");
+  }
+
+  function zoteroLibraryPath(library) {
+    return `/groups/${encodeURIComponent(String(library.group_id ?? library.id))}`;
+  }
+
+  function zoteroGroupGrant(access, groupId) {
+    const groups = access?.groups;
+    if (!groups || typeof groups !== "object") return null;
+    const specific = groups[String(groupId)];
+    const grant = specific && typeof specific === "object" ? specific : groups.all;
+    if (!grant || typeof grant !== "object") return null;
+    return { library: Boolean(grant.library), write: Boolean(grant.write) };
+  }
+
+  // Owner/admin always may edit; ordinary members may edit only when
+  // libraryEditing allows members. When the API omits admins/members for a
+  // group from the user's own group list, key write + libraryEditing decides.
+  function zoteroGroupHasRoleLists(group) {
+    const data = group?.data || {};
+    return (Array.isArray(data.admins) && data.admins.length > 0) ||
+      (Array.isArray(data.members) && data.members.length > 0);
+  }
+
+  function zoteroGroupEditability(group, userID) {
+    const data = group?.data || {};
+    const id = Number(userID);
+    const owner = Number(data.owner);
+    const admins = Array.isArray(data.admins) ? data.admins.map(Number) : [];
+    const members = Array.isArray(data.members) ? data.members.map(Number) : [];
+    const isOwner = Number.isFinite(owner) && owner === id;
+    const isAdmin = isOwner || admins.includes(id);
+    const hasRoleLists = zoteroGroupHasRoleLists(group);
+    const isMember = isAdmin || members.includes(id) || !hasRoleLists;
+    const editing = String(data.libraryEditing || "").toLowerCase();
+    const editable = isAdmin || (isMember && (editing === "members" || editing === "any"));
+    return { role: isAdmin ? (isOwner ? "owner" : "admin") : "member", editable };
+  }
+
+  function normalizeZoteroCollectionName(value) {
+    return String(value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+  }
+
+  function zoteroCreatedKey(data) {
+    const result = data && typeof data === "object" ? data : {};
+    const saved = result.successful?.["0"] ?? result.success?.["0"];
+    if (typeof saved === "string" && saved) return saved;
+    if (saved && typeof saved === "object") {
+      const key = saved.key || saved.data?.key;
+      if (key) return key;
+    }
+    const failed = result.failed?.["0"];
+    if (failed) {
+      const detail = failed.message || failed.error || JSON.stringify(failed);
+      throw new ZoteroApiError(`Zotero rejected the collection: ${detail}`, null, result);
+    }
+    return null;
+  }
+
+  function findZoteroCollectionByName(collections, name) {
+    const target = normalizeZoteroCollectionName(name);
+    return collections.find(collection => {
+      const data = collection?.data || {};
+      if (data.parentCollection && data.parentCollection !== false) return false;
+      return normalizeZoteroCollectionName(data.name) === target;
+    }) || null;
+  }
+
+  // Maps DOI -> Zotero item info by paging an items/top endpoint (group library
+  // or one collection). 100 items per request is the API maximum.
+  async function scanZoteroDoiIndex(apiKey, itemsPath, delayMs, onProgress) {
+    const byDoi = new Map();
+    let start = 0;
+    let scanned = 0;
+    let total = null;
+    for (;;) {
+      if (stopRequested) throw new QueueStopError();
+      const separator = itemsPath.includes("?") ? "&" : "?";
+      const res = await zoteroRequest(
+        apiKey,
+        `${itemsPath}${separator}limit=${ZOTERO_PAGE_SIZE}&start=${start}`,
+        { delayMs }
+      );
+      if (total === null && Number.isFinite(res.totalResults)) total = res.totalResults;
+      const page = Array.isArray(res.data) ? res.data : [];
+      for (const item of page) {
+        if (!item || item.data?.deleted) continue;
+        const doi = SciSpaceDB.normalizeZoteroDoi(item.data?.DOI);
+        if (!doi || byDoi.has(doi)) continue;
+        const version = Number.isFinite(item.version)
+          ? item.version
+          : (Number.isFinite(item.data?.version) ? item.data.version : null);
+        byDoi.set(doi, {
+          key: item.key,
+          version,
+          title: item.data?.title || null,
+          item_type: item.data?.itemType || null,
+          collections: Array.isArray(item.data?.collections) ? [...item.data.collections] : []
+        });
+      }
+      scanned += page.length;
+      start += page.length;
+      const done = page.length < ZOTERO_PAGE_SIZE || (total !== null && start >= total);
+      onProgress?.({ scanned, total, done });
+      if (done || !page.length) break;
+    }
+    return { byDoi, scanned, total };
+  }
+
+  async function listZoteroCollections(apiKey, library, delayMs) {
+    const collections = [];
+    let start = 0;
+    for (;;) {
+      if (stopRequested) throw new QueueStopError();
+      const res = await zoteroRequest(
+        apiKey,
+        `${zoteroLibraryPath(library)}/collections?limit=${ZOTERO_PAGE_SIZE}&start=${start}`,
+        { delayMs }
+      );
+      const page = Array.isArray(res.data) ? res.data : [];
+      collections.push(...page);
+      start += page.length;
+      if (page.length < ZOTERO_PAGE_SIZE) break;
+      if (Number.isFinite(res.totalResults) && start >= res.totalResults) break;
+    }
+    return collections;
+  }
+
+  async function buildZoteroRunData(run) {
+    let ids = Array.isArray(run.unique_ids) ? run.unique_ids.filter(Boolean) : [];
+    if (!ids.length) ids = await SciSpaceDB.getUniqueIdsForRun(run.id);
+    const papers = await SciSpaceDB.getPapersByIds(ids);
+    const byId = new Map(papers.map(paper => [paper.unique_id, paper]));
+    const doiEntries = new Map();
+    const missingDoi = [];
+    for (const uniqueId of ids) {
+      const paper = byId.get(uniqueId);
+      const doi = SciSpaceDB.normalizeZoteroDoi(paper?.doi);
+      if (!doi) {
+        missingDoi.push(uniqueId);
+        continue;
+      }
+      if (!doiEntries.has(doi)) {
+        doiEntries.set(doi, {
+          doi,
+          unique_ids: [],
+          title: paper?.title || null,
+          raw_doi: paper?.doi || null
+        });
+      }
+      doiEntries.get(doi).unique_ids.push(uniqueId);
+    }
+    return { run, ids, papers, dois: [...doiEntries.values()], missingDoi };
+  }
+
+  function selectedZoteroLibrary() {
+    const select = $("#zoteroLibrarySelect");
+    if (!select) return null;
+    return zoteroLibrariesCache.find(library => library.id === select.value) || null;
+  }
+
+  function selectedZoteroRuns() {
+    if ($("#zoteroAllRuns")?.checked) {
+      return runsCache.filter(run => (Array.isArray(run.unique_ids) && run.unique_ids.length) || Number(run.paper_count || 0) > 0);
+    }
+    const select = $("#zoteroRunSelect");
+    const run = select ? runsCache.find(item => item.id === select.value) : null;
+    return run ? [run] : [];
+  }
+
+  function setZoteroProgress(value, max, text = null) {
+    const bar = $("#zoteroProgress");
+    if (!bar) return;
+    const safeMax = Math.max(1, Number(max) || 0);
+    bar.max = safeMax;
+    bar.value = Math.min(Math.max(Number(value) || 0, 0), safeMax);
+    if (text !== null) $("#zoteroProgressText").textContent = text;
+  }
+
+  function syncZoteroRunSelectState() {
+    const select = $("#zoteroRunSelect");
+    if (!select) return;
+    select.disabled = !runsCache.length || Boolean($("#zoteroAllRuns")?.checked);
+  }
+
+  function updateZoteroKeyStatus(apiKey) {
+    const input = $("#zoteroApiKey");
+    const status = $("#zoteroKeyStatus");
+    const clear = $("#clearZoteroKey");
+    if (!input || !status) return;
+    status.dataset.saved = apiKey ? "true" : "false";
+    if (apiKey) {
+      input.placeholder = `Saved key ends with …${apiKey.slice(-4)} — paste a new key to replace it`;
+      status.textContent = "Zotero API key saved in IndexedDB meta.";
+      if (clear) clear.disabled = taskRunning;
+    } else {
+      input.placeholder = "Paste a Zotero API key with group library write access";
+      status.textContent = "No Zotero API key saved yet.";
+      if (clear) clear.disabled = true;
+    }
+  }
+
+  function updateZoteroLibraryDetail() {
+    const library = selectedZoteroLibrary();
+    const detail = $("#zoteroLibraryDetail");
+    if (!detail) return;
+    if (!library) {
+      detail.textContent = "";
+      return;
+    }
+    const items = Number.isFinite(library.num_items) ? `${library.num_items.toLocaleString()} items` : "item count unknown";
+    detail.textContent = `Group ${library.group_id} · ${library.role} · libraryEditing: ${library.library_editing || "unknown"} · ${items}`;
+  }
+
+  function renderZoteroLibraries(libraries) {
+    const select = $("#zoteroLibrarySelect");
+    if (!select) return;
+    const previous = select.value;
+    if (!libraries.length) {
+      select.innerHTML = '<option value="">No writable group stored — find groups first</option>';
+      select.disabled = true;
+      updateZoteroLibraryDetail();
+      return;
+    }
+    select.disabled = false;
+    select.innerHTML = libraries.map(library => `
+      <option value="${escapeHtml(library.id)}">${escapeHtml(library.name)} · ${escapeHtml(library.role || "member")} · ${Number(library.num_items || 0).toLocaleString()} items</option>
+    `).join("");
+    select.value = libraries.some(library => library.id === previous) ? previous : libraries[0].id;
+    updateZoteroLibraryDetail();
+  }
+
+  function renderZoteroRunOptions(runs) {
+    const select = $("#zoteroRunSelect");
+    if (!select) return;
+    if (!runs.length) {
+      select.innerHTML = '<option value="">No search run yet — collect a query first</option>';
+      syncZoteroRunSelectState();
+      return;
+    }
+    const previous = select.value;
+    select.innerHTML = runs.map(run => `
+      <option value="${escapeHtml(run.id)}">${escapeHtml(shortQuery(run.query))} · ${Number(run.paper_count || 0)} papers</option>
+    `).join("");
+    select.value = runs.some(run => run.id === previous) ? previous : runs[0].id;
+    syncZoteroRunSelectState();
+  }
+
+  function renderZoteroCollectionList(collections) {
+    const container = $("#zoteroCollectionList");
+    if (!container) return;
+    if (!collections.length) {
+      container.innerHTML = '<p class="muted small">No Zotero collection stored yet.</p>';
+      return;
+    }
+    container.innerHTML = collections.slice(0, 12).map(record => {
+      const library = zoteroLibrariesCache.find(item => item.id === record.library_id);
+      return `
+        <article class="run-item">
+          <div class="run-query" title="${escapeHtml(record.query || record.name || "")}">${escapeHtml(shortQuery(record.query || record.name || "", 90))}</div>
+          <div class="run-meta">
+            <span>${escapeHtml(library?.name || `Library ${record.library_id}`)} · ${record.created ? "created" : "reused"}</span>
+            <span title="Zotero collection key">${escapeHtml(record.collection_key || "")}</span>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  function renderZoteroRunSummary(summaries) {
+    const container = $("#zoteroRunSummary");
+    if (!container) return;
+    if (!summaries.length) {
+      container.innerHTML = '<p class="muted small">No Zotero run summary yet.</p>';
+      return;
+    }
+    container.innerHTML = summaries.map(summary => {
+      const bits = summary.kind === "fetch"
+        ? [`${summary.mapped} / ${summary.total} DOI(s) mapped`, `${summary.stored} key row(s)`]
+        : [`${summary.found} / ${summary.total} DOI(s) in library`, `${summary.missing} missing`];
+      if (summary.in_collection !== null && summary.in_collection !== undefined) {
+        bits.push(`${summary.in_collection} in collection`);
+      }
+      if (summary.missing_doi) bits.push(`${summary.missing_doi} paper(s) without DOI`);
+      return `
+        <article class="run-item">
+          <div class="run-query" title="${escapeHtml(summary.query)}">${escapeHtml(shortQuery(summary.query, 90))}</div>
+          <div class="run-meta">
+            <span>${summary.kind === "fetch" ? "Item keys" : "Library check"} · ${escapeHtml(bits.join(" · "))}</span>
+            <span title="Zotero collection key">${escapeHtml(summary.collection_key || "no collection")}</span>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  function clearZoteroSummary() {
+    const container = $("#zoteroRunSummary");
+    if (container) container.innerHTML = '<p class="muted small">Working…</p>';
+  }
+
+  async function renderZoteroRunDois() {
+    const token = ++zoteroDoiRenderToken;
+    const textarea = $("#zoteroDoiList");
+    const count = $("#countRunDois");
+    if (!textarea) return;
+    const runs = selectedZoteroRuns();
+    if (!runs.length) {
+      textarea.value = "";
+      if (count) count.textContent = "0";
+      return;
+    }
+
+    const blocks = [];
+    let totalDois = 0;
+    let totalPapersWithoutDoi = 0;
+    for (const run of runs) {
+      const data = await buildZoteroRunData(run);
+      if (token !== zoteroDoiRenderToken) return;
+      totalDois += data.dois.length;
+      totalPapersWithoutDoi += data.missingDoi.length;
+      const header = `Query: ${run.query}`;
+      const missingNote = data.missingDoi.length ? `, ${data.missingDoi.length} without DOI` : "";
+      const sub = `DOIs (${data.dois.length} of ${data.ids.length} paper${data.ids.length === 1 ? "" : "s"}${missingNote}):`;
+      blocks.push([header, sub, ...data.dois.map(entry => entry.doi)].join("\n"));
+    }
+    if (token !== zoteroDoiRenderToken) return;
+    textarea.value = blocks.join("\n\n---\n\n");
+    if (count) count.textContent = totalDois.toLocaleString();
+    if (!textarea.value && !taskRunning && totalPapersWithoutDoi) {
+      $("#zoteroDetail").textContent = `${totalPapersWithoutDoi} paper(s) in the selected run have no DOI.`;
+    }
+  }
+
+  async function refreshZoteroPanel() {
+    try {
+      const [apiKey, libraries, collections, items] = await Promise.all([
+        SciSpaceDB.getZoteroApiKey(),
+        SciSpaceDB.getZoteroLibraries(),
+        SciSpaceDB.getZoteroCollections(),
+        SciSpaceDB.getZoteroItems()
+      ]);
+      zoteroLibrariesCache = libraries;
+      zoteroCollectionsCache = collections;
+      updateZoteroKeyStatus(apiKey);
+      renderZoteroLibraries(libraries);
+      renderZoteroRunOptions(runsCache);
+      renderZoteroCollectionList(collections);
+      $("#countZoteroLibraries").textContent = libraries.length.toLocaleString();
+      $("#countZoteroCollections").textContent = collections.length.toLocaleString();
+      $("#countZoteroItems").textContent = items.length.toLocaleString();
+      await renderZoteroRunDois();
+    } catch (error) {
+      const status = $("#zoteroStatus");
+      if (status) status.textContent = "Zotero panel error.";
+      const detail = $("#zoteroDetail");
+      if (detail) detail.textContent = error.message;
+    }
+  }
+
+  async function saveZoteroApiKeyFromInput() {
+    if (taskRunning) return;
+    const input = $("#zoteroApiKey");
+    const value = String(input?.value || "").trim();
+    if (!value) return showToast("Paste a Zotero API key first.", true);
+    try {
+      await SciSpaceDB.saveZoteroApiKey(value);
+      if (input) input.value = "";
+      await refreshZoteroPanel();
+      showToast("Zotero API key saved in IndexedDB meta.");
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  }
+
+  async function clearZoteroKey() {
+    if (taskRunning) return;
+    if (!confirm("Forget the saved Zotero API key? Stored groups, collections and item keys stay in IndexedDB.")) return;
+    try {
+      await SciSpaceDB.clearZoteroApiKey();
+      await refreshZoteroPanel();
+      showToast("Zotero API key removed from IndexedDB meta.");
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  }
+
+  async function copyZoteroDois(doisOnly) {
+    const textarea = $("#zoteroDoiList");
+    const source = textarea?.value || "";
+    if (!source.trim()) return showToast("No DOI list to copy.", true);
+    const text = doisOnly
+      ? source.split(/\r?\n/).map(line => line.trim()).filter(line => /^10\.\d{4,9}\//i.test(line)).join("\n")
+      : source;
+    if (!text) return showToast("No DOI line found to copy.", true);
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      textarea.focus();
+      textarea.select();
+      document.execCommand("copy");
+    }
+    showToast(doisOnly ? "DOI list copied." : "Query and DOI list copied.");
+  }
+
+  async function findWritableGroups() {
+    if (taskRunning) return;
+    const apiKey = await SciSpaceDB.getZoteroApiKey();
+    if (!apiKey) return showToast("Save your Zotero API key first.", true);
+
+    setTaskRunning(true);
+    stopRequested = false;
+    clearZoteroSummary();
+    const delayMs = safeDelay($("#zoteroDelay"));
+    try {
+      $("#zoteroStatus").textContent = "Verifying the Zotero API key…";
+      $("#zoteroDetail").textContent = "GET /keys/current";
+      setZoteroProgress(0, 1, "0 / 1");
+      const keyRes = await zoteroRequest(apiKey, "/keys/current", { delayMs });
+      const info = keyRes.data || {};
+      const userID = Number(info.userID);
+      if (!Number.isFinite(userID)) throw new Error("Zotero did not return a userID for this key.");
+      await SciSpaceDB.setMetaValue("zotero_user_id", String(userID));
+      if (info.username) await SciSpaceDB.setMetaValue("zotero_username", String(info.username));
+      setZoteroProgress(1, 1, "1 / 1");
+
+      $("#zoteroStatus").textContent = "Loading groups…";
+      $("#zoteroDetail").textContent = `User ${userID}${info.username ? ` (${info.username})` : ""}`;
+      const groups = [];
+      let start = 0;
+      for (;;) {
+        if (stopRequested) throw new QueueStopError();
+        const res = await zoteroRequest(
+          apiKey,
+          `/users/${userID}/groups?limit=${ZOTERO_PAGE_SIZE}&start=${start}`,
+          { delayMs }
+        );
+        const page = Array.isArray(res.data) ? res.data : [];
+        groups.push(...page);
+        start += page.length;
+        if (page.length < ZOTERO_PAGE_SIZE) break;
+        if (Number.isFinite(res.totalResults) && start >= res.totalResults) break;
+      }
+
+      const writable = [];
+      for (let index = 0; index < groups.length; index += 1) {
+        if (stopRequested) throw new QueueStopError();
+        const group = groups[index];
+        let detail = group;
+        let data = detail?.data || {};
+        if (!zoteroGroupHasRoleLists(detail)) {
+          try {
+            const res = await zoteroRequest(apiKey, `/groups/${encodeURIComponent(String(group.id))}`, { delayMs });
+            detail = res.data || group;
+            data = detail.data || data;
+          } catch (error) {
+            if (error instanceof QueueStopError) throw error;
+          }
+        }
+        $("#zoteroStatus").textContent = `Checking group ${index + 1} of ${groups.length}`;
+        $("#zoteroDetail").textContent = shortQuery(data.name || `Group ${group.id}`, 80);
+        setZoteroProgress(index + 1, groups.length, `${index + 1} / ${groups.length}`);
+        const grant = zoteroGroupGrant(info.access, group.id);
+        const edit = zoteroGroupEditability(detail, userID);
+        if (!grant?.write || !edit.editable) continue;
+        writable.push({
+          id: String(group.id),
+          group_id: Number(group.id),
+          library_type: "group",
+          name: String(data.name || `Group ${group.id}`),
+          can_read: Boolean(grant.library),
+          can_write: true,
+          role: edit.role,
+          library_editing: data.libraryEditing || null,
+          num_items: Number.isFinite(detail.meta?.numItems) ? detail.meta.numItems : null,
+          url: detail.links?.alternate?.href || null,
+          user_id: userID,
+          fetched_at: new Date().toISOString()
+        });
+      }
+
+      await SciSpaceDB.replaceZoteroLibraries(writable);
+      $("#zoteroStatus").textContent = `Writable groups: ${writable.length} of ${groups.length}.`;
+      $("#zoteroDetail").textContent = writable.length
+        ? writable.map(library => `${library.name} (${library.group_id}, ${library.role})`).join(" · ")
+        : "This key has no group with write permission where your role can edit the library.";
+      showToast(
+        writable.length ? `Found ${writable.length} writable group(s).` : "No writable group found.",
+        !writable.length
+      );
+    } catch (error) {
+      if (error instanceof QueueStopError || stopRequested) {
+        $("#zoteroStatus").textContent = "Group discovery stopped by user.";
+      } else {
+        $("#zoteroStatus").textContent = "Group discovery failed.";
+        $("#zoteroDetail").textContent = error.message;
+        showToast(error.message, true);
+      }
+    } finally {
+      setTaskRunning(false);
+      await refreshZoteroPanel();
+    }
+  }
+
+  async function ensureZoteroCollections() {
+    if (taskRunning) return;
+    const apiKey = await SciSpaceDB.getZoteroApiKey();
+    if (!apiKey) return showToast("Save your Zotero API key first.", true);
+    const library = selectedZoteroLibrary();
+    if (!library) return showToast("Choose a writable Zotero group first.", true);
+    const runs = selectedZoteroRuns();
+    if (!runs.length) return showToast("Choose a search run with papers first.", true);
+
+    setTaskRunning(true);
+    stopRequested = false;
+    clearZoteroSummary();
+    const delayMs = safeDelay($("#zoteroDelay"));
+    try {
+      $("#zoteroStatus").textContent = "Listing Zotero collections…";
+      $("#zoteroDetail").textContent = `Library: ${library.name}`;
+      setZoteroProgress(0, runs.length, `0 / ${runs.length}`);
+      const collections = await listZoteroCollections(apiKey, library, delayMs);
+      let createdCount = 0;
+      for (let index = 0; index < runs.length; index += 1) {
+        if (stopRequested) throw new QueueStopError();
+        const run = runs[index];
+        const name = String(run.query || "").trim();
+        if (!name) continue;
+        if (name.length > 255) {
+          throw new Error(`Query exceeds Zotero's 255-character collection name limit: ${shortQuery(name, 60)}`);
+        }
+        $("#zoteroStatus").textContent = `Collections: run ${index + 1} of ${runs.length}`;
+        $("#zoteroDetail").textContent = shortQuery(name, 80);
+        let collection = findZoteroCollectionByName(collections, name);
+        let created = false;
+        if (!collection) {
+          const res = await zoteroRequest(apiKey, `${zoteroLibraryPath(library)}/collections`, {
+            method: "POST",
+            delayMs,
+            headers: { "Zotero-Write-Token": crypto.randomUUID() },
+            body: [{ name, parentCollection: false }]
+          });
+          const key = zoteroCreatedKey(res.data);
+          if (!key) throw new Error(`Zotero did not return a collection key for "${shortQuery(name, 48)}".`);
+          collection = { key, version: res.version, data: { name, parentCollection: false } };
+          collections.push(collection);
+          created = true;
+          createdCount += 1;
+        }
+        await SciSpaceDB.saveZoteroCollection({
+          library_id: library.id,
+          run_id: run.id,
+          query: name,
+          name: collection.data?.name || name,
+          collection_key: collection.key,
+          version: collection.version ?? collection.data?.version ?? null,
+          created,
+          fetched_at: new Date().toISOString()
+        });
+        setZoteroProgress(index + 1, runs.length, `${index + 1} / ${runs.length}`);
+      }
+      await refreshZoteroPanel();
+      $("#zoteroStatus").textContent = `Collections ready: ${runs.length} run(s), ${createdCount} created.`;
+      $("#zoteroDetail").textContent = `Library: ${library.name}. Collection keys are stored in zoteroCollections.`;
+      showToast(`Zotero collections ready (${createdCount} new).`);
+    } catch (error) {
+      if (error instanceof QueueStopError || stopRequested) {
+        $("#zoteroStatus").textContent = "Collection scan stopped by user.";
+        $("#zoteroDetail").textContent = "Completed collections remain stored.";
+      } else {
+        $("#zoteroStatus").textContent = "Collection scan failed.";
+        $("#zoteroDetail").textContent = error.message;
+        showToast(error.message, true);
+      }
+    } finally {
+      setTaskRunning(false);
+      await refreshZoteroPanel();
+    }
+  }
+
+  async function checkZoteroDois() {
+    if (taskRunning) return;
+    const apiKey = await SciSpaceDB.getZoteroApiKey();
+    if (!apiKey) return showToast("Save your Zotero API key first.", true);
+    const library = selectedZoteroLibrary();
+    if (!library) return showToast("Choose a writable Zotero group first.", true);
+    const runs = selectedZoteroRuns();
+    if (!runs.length) return showToast("Choose a search run with papers first.", true);
+
+    setTaskRunning(true);
+    stopRequested = false;
+    clearZoteroSummary();
+    const delayMs = safeDelay($("#zoteroDelay"));
+    try {
+      const runData = [];
+      for (const run of runs) runData.push(await buildZoteroRunData(run));
+      const totalDois = runData.reduce((sum, data) => sum + data.dois.length, 0);
+      if (!totalDois) {
+        $("#zoteroStatus").textContent = "No DOI found in the selected run(s).";
+        $("#zoteroDetail").textContent = "Papers without a DOI field cannot be matched in Zotero.";
+        return;
+      }
+
+      $("#zoteroStatus").textContent = `Scanning ${library.name} for DOIs…`;
+      $("#zoteroDetail").textContent = "Reading top-level Zotero items, 100 per page.";
+      setZoteroProgress(0, 1, "0 items");
+      const { byDoi, scanned } = await scanZoteroDoiIndex(
+        apiKey,
+        `${zoteroLibraryPath(library)}/items/top`,
+        delayMs,
+        ({ scanned: count, total: known }) => {
+          setZoteroProgress(count, known || count || 1, `${count}${known ? ` / ${known}` : ""} items`);
+          $("#zoteroDetail").textContent = `Scanned ${count} library item(s)${known ? ` of ${known}` : ""}.`;
+        }
+      );
+
+      const summaries = [];
+      let foundTotal = 0;
+      for (const data of runData) {
+        const collection = await SciSpaceDB.getZoteroCollection(library.id, data.run.id);
+        let found = 0;
+        let inCollection = 0;
+        for (const entry of data.dois) {
+          const item = byDoi.get(entry.doi);
+          if (!item) continue;
+          found += 1;
+          if (collection && item.collections.includes(collection.collection_key)) inCollection += 1;
+        }
+        foundTotal += found;
+        summaries.push({
+          kind: "check",
+          run_id: data.run.id,
+          query: data.run.query,
+          total: data.dois.length,
+          found,
+          missing: data.dois.length - found,
+          in_collection: collection ? inCollection : null,
+          collection_key: collection?.collection_key || null,
+          missing_doi: data.missingDoi.length
+        });
+      }
+
+      renderZoteroRunSummary(summaries);
+      setZoteroProgress(foundTotal, totalDois, `${foundTotal} / ${totalDois}`);
+      $("#zoteroStatus").textContent = `Library check complete: ${foundTotal} of ${totalDois} DOI(s) found.`;
+      $("#zoteroDetail").textContent = `${scanned} library item(s) scanned · ${summaries.length} run(s).`;
+      showToast(`Zotero check: ${foundTotal} of ${totalDois} DOIs present.`);
+    } catch (error) {
+      if (error instanceof QueueStopError || stopRequested) {
+        $("#zoteroStatus").textContent = "Library check stopped by user.";
+        $("#zoteroDetail").textContent = "No item keys were changed.";
+      } else {
+        $("#zoteroStatus").textContent = "Library check failed.";
+        $("#zoteroDetail").textContent = error.message;
+        showToast(error.message, true);
+      }
+    } finally {
+      setTaskRunning(false);
+      await refreshZoteroPanel();
+    }
+  }
+
+  async function fetchZoteroItemKeys() {
+    if (taskRunning) return;
+    const apiKey = await SciSpaceDB.getZoteroApiKey();
+    if (!apiKey) return showToast("Save your Zotero API key first.", true);
+    const library = selectedZoteroLibrary();
+    if (!library) return showToast("Choose a writable Zotero group first.", true);
+    const runs = selectedZoteroRuns();
+    if (!runs.length) return showToast("Choose a search run with papers first.", true);
+
+    setTaskRunning(true);
+    stopRequested = false;
+    clearZoteroSummary();
+    const delayMs = safeDelay($("#zoteroDelay"));
+    try {
+      const runData = [];
+      for (const run of runs) runData.push(await buildZoteroRunData(run));
+      const totalDois = new Set(runData.flatMap(data => data.dois.map(entry => entry.doi))).size;
+      if (!totalDois) {
+        $("#zoteroStatus").textContent = "No DOI found in the selected run(s).";
+        $("#zoteroDetail").textContent = "Papers without a DOI field cannot be matched in Zotero.";
+        return;
+      }
+
+      const itemByDoi = new Map();
+      let resolvedDois = 0;
+      setZoteroProgress(0, totalDois, `0 / ${totalDois}`);
+
+      // Fast path: a stored collection key lets us page just that collection.
+      for (let index = 0; index < runData.length; index += 1) {
+        if (stopRequested) throw new QueueStopError();
+        const data = runData[index];
+        let collection = await SciSpaceDB.getZoteroCollection(library.id, data.run.id);
+        if (!collection) continue;
+        $("#zoteroStatus").textContent = `Collection ${index + 1} of ${runData.length}`;
+        $("#zoteroDetail").textContent = shortQuery(data.run.query, 80);
+        let collectionIndex;
+        try {
+          collectionIndex = await scanZoteroDoiIndex(
+            apiKey,
+            `${zoteroLibraryPath(library)}/collections/${encodeURIComponent(collection.collection_key)}/items/top`,
+            delayMs,
+            ({ scanned, total }) => {
+              $("#zoteroDetail").textContent = `${shortQuery(data.run.query, 60)} · scanned ${scanned}${total ? ` / ${total}` : ""} collection item(s)`;
+            }
+          );
+        } catch (error) {
+          if (error instanceof QueueStopError) throw error;
+          if (error instanceof ZoteroApiError && error.status === 404) {
+            const missingKey = collection.collection_key;
+            await SciSpaceDB.deleteZoteroCollection(library.id, data.run.id);
+            collection = null;
+            $("#zoteroDetail").textContent = `Collection ${missingKey} no longer exists; falling back to a full library scan.`;
+          } else {
+            throw error;
+          }
+        }
+        if (!collection) continue;
+        for (const entry of data.dois) {
+          if (itemByDoi.has(entry.doi)) continue;
+          const item = collectionIndex.byDoi.get(entry.doi);
+          if (!item) continue;
+          itemByDoi.set(entry.doi, item);
+          resolvedDois += 1;
+        }
+        setZoteroProgress(resolvedDois, totalDois, `${resolvedDois} / ${totalDois}`);
+      }
+
+      // Fallback: scan top-level library items once for every DOI still missing.
+      const missingDois = new Set();
+      for (const data of runData) {
+        for (const entry of data.dois) {
+          if (!itemByDoi.has(entry.doi)) missingDois.add(entry.doi);
+        }
+      }
+      if (missingDois.size) {
+        $("#zoteroStatus").textContent = `Scanning ${library.name} for ${missingDois.size} remaining DOI(s)…`;
+        const { byDoi } = await scanZoteroDoiIndex(
+          apiKey,
+          `${zoteroLibraryPath(library)}/items/top`,
+          delayMs,
+          ({ scanned, total: known }) => {
+            setZoteroProgress(scanned, known || scanned || 1, `${scanned}${known ? ` / ${known}` : ""} items`);
+            $("#zoteroDetail").textContent = `Scanned ${scanned} library item(s)${known ? ` of ${known}` : ""}.`;
+          }
+        );
+        for (const doi of missingDois) {
+          const item = byDoi.get(doi);
+          if (!item) continue;
+          itemByDoi.set(doi, item);
+          resolvedDois += 1;
+        }
+        setZoteroProgress(resolvedDois, totalDois, `${resolvedDois} / ${totalDois}`);
+      }
+
+      const fetchedAt = new Date().toISOString();
+      let storedRows = 0;
+      const summaries = [];
+      for (const data of runData) {
+        const collection = await SciSpaceDB.getZoteroCollection(library.id, data.run.id);
+        const rows = [];
+        let mapped = 0;
+        for (const entry of data.dois) {
+          const item = itemByDoi.get(entry.doi);
+          if (!item) continue;
+          mapped += 1;
+          const inRunCollection = Boolean(collection && item.collections.includes(collection.collection_key));
+          for (const uniqueId of entry.unique_ids) {
+            rows.push({
+              library_id: library.id,
+              library_group_id: library.group_id,
+              run_id: data.run.id,
+              unique_id: uniqueId,
+              doi: entry.doi,
+              key: item.key,
+              version: item.version ?? null,
+              title: item.title || entry.title || null,
+              item_type: item.item_type || null,
+              collections: item.collections,
+              collection_key: collection?.collection_key || null,
+              in_run_collection: inRunCollection,
+              fetched_at: fetchedAt
+            });
+          }
+        }
+        const saved = await SciSpaceDB.saveZoteroItems(rows);
+        storedRows += saved;
+        summaries.push({
+          kind: "fetch",
+          run_id: data.run.id,
+          query: data.run.query,
+          total: data.dois.length,
+          mapped,
+          stored: saved,
+          collection_key: collection?.collection_key || null,
+          missing_doi: data.missingDoi.length
+        });
+      }
+
+      renderZoteroRunSummary(summaries);
+      setZoteroProgress(resolvedDois, totalDois, `${resolvedDois} / ${totalDois}`);
+      $("#zoteroStatus").textContent = `Item keys fetched: ${resolvedDois} of ${totalDois} DOI(s) mapped.`;
+      $("#zoteroDetail").textContent = `${storedRows} zoteroItems row(s) stored across ${runData.length} run(s).`;
+      showToast(`Zotero item keys stored: ${storedRows} row(s).`);
+    } catch (error) {
+      if (error instanceof QueueStopError || stopRequested) {
+        $("#zoteroStatus").textContent = "Item key fetch stopped by user.";
+        $("#zoteroDetail").textContent = "Completed runs remain stored.";
+      } else {
+        $("#zoteroStatus").textContent = "Item key fetch failed.";
+        $("#zoteroDetail").textContent = error.message;
+        showToast(error.message, true);
+      }
+    } finally {
+      setTaskRunning(false);
+      await refreshZoteroPanel();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Database tab
   // ---------------------------------------------------------------------------
 
@@ -1355,6 +2293,7 @@
       renderRecentRuns(runs);
       renderRunOptions(runs);
       await refreshInsightPanel();
+      await refreshZoteroPanel();
       $("#dbStatus").textContent = "IndexedDB ready";
     } catch (error) {
       $("#dbStatus").textContent = "Database error";
@@ -1401,7 +2340,7 @@
   }
 
   async function clearDatabase() {
-    if (!confirm("Delete all papers, authors, search runs, vector pages, and column values from this browser profile?")) return;
+    if (!confirm("Delete all papers, authors, search runs, vector pages, column values, and Zotero links from this browser profile? The Zotero API key is also removed.")) return;
     try {
       await SciSpaceDB.clearAll();
       await refreshDatabase();
@@ -1439,6 +2378,23 @@
     $("#fetchInsight").addEventListener("click", () => void fetchInsightSelected());
     $("#fetchMissingInsights").addEventListener("click", () => void fetchMissingInsights());
     $("#refreshInsights").addEventListener("click", () => void refreshInsightPanel());
+    $("#saveZoteroKey").addEventListener("click", () => void saveZoteroApiKeyFromInput());
+    $("#clearZoteroKey").addEventListener("click", () => void clearZoteroKey());
+    $("#findZoteroGroups").addEventListener("click", () => void findWritableGroups());
+    $("#zoteroLibrarySelect").addEventListener("change", updateZoteroLibraryDetail);
+    $("#zoteroRunSelect").addEventListener("change", () => void renderZoteroRunDois());
+    $("#zoteroAllRuns").addEventListener("change", () => {
+      syncZoteroRunSelectState();
+      void renderZoteroRunDois();
+    });
+    $("#copyZoteroDois").addEventListener("click", () => void copyZoteroDois(false));
+    $("#copyZoteroDoiLines").addEventListener("click", () => void copyZoteroDois(true));
+    $("#zoteroDelay").addEventListener("change", () => safeDelay($("#zoteroDelay")));
+    $("#refreshZotero").addEventListener("click", () => void refreshZoteroPanel());
+    $("#zoteroEnsureCollections").addEventListener("click", () => void ensureZoteroCollections());
+    $("#zoteroCheckDois").addEventListener("click", () => void checkZoteroDois());
+    $("#zoteroFetchKeys").addEventListener("click", () => void fetchZoteroItemKeys());
+    $("#stopZoteroTask").addEventListener("click", requestStop);
     $("#exportBackup").addEventListener("click", exportDatabase);
     $("#importFile").addEventListener("change", () => { $("#importBackup").disabled = !$("#importFile").files?.length; });
     $("#importBackup").addEventListener("click", importDatabase);

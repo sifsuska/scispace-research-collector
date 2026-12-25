@@ -13,6 +13,7 @@ A Chrome Manifest V3 extension that opens a side panel only on `https://scispace
 - Core columns queue: scans every saved search run against the `request_search_term` index on `columnData` and queues runs that still lack any of the first four columns (Insights, TL;DR, Conclusions, Results) for any of their papers. Busy responses (429, 5xx, no response) wait 1 minute and retry; 401, 403 or another 4xx response terminates the queue with the remaining entries still queued.
 - Global insight per question: calls SciSpace's `/api/paper-info/global-insights` with the first five papers of a run. Only the returned `global_insight` text and the citation map (footnote number → paper from `context_map`) are stored in the `globalInsights` store; the rest of the response is discarded and citations are never inferred from paper order. `[^N]` footnotes are rendered as links to the cited paper.
 - Normalized `papers` and `authors` records based on the supplied header definitions.
+- Zotero group library integration: paste a Zotero API key (stored in IndexedDB `meta`, excluded from backups), discover groups you can write to, list the query + DOI list for each search run, find/create one collection per query, check which DOIs already exist in the library, and store each DOI's Zotero item key in `zoteroItems` for later updates.
 - Original vector-search response saved in `vectorPages` for future reprocessing.
 - Search-run metadata and page-to-paper relationships; a page snapshot is replaced when it is re-fetched.
 - All 22 generic columns, selectable individually or together.
@@ -21,7 +22,7 @@ A Chrome Manifest V3 extension that opens a side panel only on `https://scispace
 - Optional skipping of column cells that are already stored.
 - Missing IDs, including IDs listed in `not_found`, retried through the individual `/columns/data` endpoint.
 - JSON export and import of every IndexedDB store (import normalizes older backups).
-- No external database or API key. The extension uses the SciSpace session already active in the tab.
+- No external database. The extension uses the SciSpace session already active in the tab; Zotero (optional) uses an API key you paste in the Zotero tab.
 
 ## Install in Chrome or Chromium
 
@@ -83,14 +84,27 @@ The **Global Insight** tab requests SciSpace's global insight for a search run (
 - The stored insight is rendered with line breaks preserved. Each `[^N]` marker links to `https://scispace.com/papers/<full_slug>` only when the stored citation has a safe slug; otherwise it stays plain text.
 - Busy responses (429, 5xx, no response) wait 1 minute and retry the identical request; 401, 403 or another 4xx stops a batch and the failed run is not stored.
 
-### 5. Export and restore
+### 5. Match papers in a Zotero group library
+
+The **Zotero** tab links search runs to a Zotero group library.
+
+- Paste a Zotero API key with group library write access and click **Save key**. The key is stored in the IndexedDB `meta` store (`zotero_api_key`), shown only as its last four characters, and is never included in database backups.
+- Click **Find writable groups**. The extension calls `GET /keys/current`, lists groups through `GET /users/{userID}/groups`, checks each group's `libraryEditing` rule against your role, and stores writable groups in `zoteroLibraries` (group id, name, role, library editing, item count).
+- Choose a destination group and a search run (or check **Loop every saved search run**). The read-only textarea lists the run's query followed by every unique DOI found in `papers.doi` for its `uniqueIds`. **Copy DOIs only** copies just the DOI lines so they can be imported into Zotero manually.
+- Import those DOIs into a collection inside the selected group, then click **Create / find collections** to store one collection per query (name = the query text) in `zoteroCollections` with its Zotero collection key.
+- Click **Check DOIs in library** to scan the group's top-level items (100 per request) and report how many DOIs exist, are missing, or are already in the run's collection.
+- Click **Fetch Zotero item keys**. When a collection key is stored, that collection is scanned first; any DOI still missing is looked up by scanning the group library once. Each match is saved in `zoteroItems` as `[library_id, unique_id]` with `doi`, the Zotero item `key`, `version`, title and collection membership.
+
+All Zotero requests use `Zotero-API-Key` with `Zotero-API-Version: 3`, are spaced by the configured delay, honour `Retry-After` on 429/503 (60 s default), and can be stopped with **Stop**.
+
+### 6. Export and restore
 
 - Open **Database**.
 - Click **Export database JSON** to save a complete backup.
 - To restore, select that JSON file and click **Import selected backup**.
 - Import merges records by default. Select **Replace existing local data** to clear the current stores before importing.
 
-The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `vectorPages`, `columnData`, `globalInsights`, and `meta` (backup `format_version` 4). Older backups are normalized during import: duplicate query runs are consolidated and column rows are reduced to one per paper-column pair.
+The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `vectorPages`, `columnData`, `globalInsights`, `zoteroLibraries`, `zoteroCollections`, `zoteroItems`, and `meta` (backup `format_version` 5). The `zotero_api_key` meta row is always excluded from exports and ignored on import. Older backups are normalized during import: duplicate query runs are consolidated and column rows are reduced to one per paper-column pair.
 
 ## IndexedDB schema
 
@@ -103,9 +117,12 @@ The JSON backup contains `papers`, `authors`, `searchRuns`, `searchResults`, `ve
 | `vectorPages` | `id` | Full page response, keyed by run and page |
 | `columnData` | `id` | `[unique_id, key]`; numeric paper ID stored in `paper_id`, request term in `request_search_term` |
 | `globalInsights` | `run_id` | Only `global_insight`, `citations` (footnote number → `{ unique_id, full_slug }` from SciSpace's `context_map`), plus `query`, `language`, `model_variant`, requested `paper_unique_ids` / `entity_full_slugs` and `fetched_at` |
-| `meta` | `key` | Small database metadata values |
+| `zoteroLibraries` | `id` | Writable Zotero groups: `group_id`, `name`, `role`, `library_editing`, `num_items` |
+| `zoteroCollections` | `id` | `[library_id, run_id]`; query, collection name, `collection_key`, `version`, `created` |
+| `zoteroItems` | `id` | `[library_id, unique_id]`; `doi`, Zotero item `key`, `version`, title, collections membership; `unique_id` references `papers` |
+| `meta` | `key` | Small database metadata values, including `zotero_api_key` (never exported) |
 
-Schema version 4. Opening version 1–3 databases upgrades in place and adds the `globalInsights` store (`globalInsights` is a new store in version 4):
+Schema version 5. Opening older databases upgrades in place: version 4 adds `globalInsights`, and version 5 adds `zoteroLibraries`, `zoteroCollections` and `zoteroItems`. Meta rows from older backups are preserved.
 
 - Old `searchRuns` rows for the same query are consolidated into one record, and their page snapshots and result rows are remapped to the deterministic run key.
 - Column rows are collapsed to one record per `[unique_id, key]`, keeping the most recently fetched value.
@@ -116,6 +133,6 @@ Keep the same unpacked extension folder when updating, so Chrome keeps the same 
 
 - The endpoints in this extension are based on the request examples supplied for this project. They are application endpoints, not a documented public SciSpace API, and SciSpace may change them.
 - You must be signed in to SciSpace in the active tab. The extension does not bypass authentication or access controls.
-- The extension intentionally limits its network bridge to four SciSpace API paths (`/api/vector-search`, `/api/paper-info/columns/bulk-data`, `/api/paper-info/columns/data`, `/api/paper-info/global-insights`). It does not read or upload data to a separate server.
+- The extension intentionally limits its SciSpace network bridge to four SciSpace API paths (`/api/vector-search`, `/api/paper-info/columns/bulk-data`, `/api/paper-info/columns/data`, `/api/paper-info/global-insights`). It does not read or upload data to a separate server. The Zotero tab calls `https://api.zotero.org/*` directly from the side panel with the key you provide.
 - All collected records remain in this browser profile's extension IndexedDB unless you export them.
 - A large crawl across all 22 columns can take a while. The delay is enforced between all bulk and individual requests to avoid rapid-fire traffic.

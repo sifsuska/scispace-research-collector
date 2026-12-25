@@ -20,6 +20,7 @@
     <button class="tab-button active" data-tab="collect" type="button">Collect</button>
     <button class="tab-button" data-tab="insights" type="button">Global Insight</button>
     <button class="tab-button" data-tab="columns" type="button">AI Columns</button>
+    <button class="tab-button" data-tab="zotero" type="button">Zotero</button>
     <button class="tab-button" data-tab="database" type="button">Database</button>
   </nav>
 
@@ -200,10 +201,101 @@
 
 
 
+    <section id="tab-zotero" class="tab-panel">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">04 / ZOTERO</p>
+          <h2>Zotero group library</h2>
+        </div>
+        <span class="step-tag">DOI matching</span>
+      </div>
+      <div class="notice notice-info compact-notice">
+        The Zotero API key is stored only in this browser profile's IndexedDB <code>meta</code> store and is never included in backups. Requests go directly to <code>api.zotero.org</code>.
+      </div>
+
+      <label class="field-label" for="zoteroApiKey">Zotero API key</label>
+      <input id="zoteroApiKey" type="password" autocomplete="off" placeholder="Paste a Zotero API key with group library write access">
+      <div class="button-row">
+        <button id="saveZoteroKey" class="button button-primary zotero-action" type="button">Save key</button>
+        <button id="clearZoteroKey" class="button button-secondary zotero-action" type="button" disabled>Forget key</button>
+      </div>
+      <p id="zoteroKeyStatus" class="muted small">No Zotero API key saved yet.</p>
+
+      <div class="subsection-heading separated">
+        <h3>Writable groups</h3>
+      </div>
+      <p class="muted small">Checks <code>/keys/current</code> permissions, the group editing rule and your role, then stores every group you can write to.</p>
+      <button id="findZoteroGroups" class="button button-secondary button-full zotero-action" type="button">Find writable groups</button>
+
+      <label class="field-label" for="zoteroLibrarySelect">Destination group library</label>
+      <select id="zoteroLibrarySelect" disabled>
+        <option value="">No writable group stored — find groups first</option>
+      </select>
+      <p id="zoteroLibraryDetail" class="muted small"></p>
+
+      <div class="subsection-heading separated">
+        <h3>DOIs per search run</h3>
+        <button id="refreshZotero" class="text-button" type="button">Refresh</button>
+      </div>
+      <label class="field-label" for="zoteroRunSelect">Search run</label>
+      <select id="zoteroRunSelect" disabled>
+        <option value="">No search run yet — collect a query first</option>
+      </select>
+      <label class="checkbox-line"><input id="zoteroAllRuns" type="checkbox"><span>Loop every saved search run</span></label>
+      <label class="field-label" for="zoteroDoiList">Query and DOI list (import these into a Zotero collection manually)</label>
+      <textarea id="zoteroDoiList" rows="8" readonly placeholder="Select a search run to build its DOI list"></textarea>
+      <div class="button-row">
+        <button id="copyZoteroDois" class="button button-secondary" type="button">Copy query + DOIs</button>
+        <button id="copyZoteroDoiLines" class="button button-secondary" type="button">Copy DOIs only</button>
+      </div>
+
+      <div class="subsection-heading separated">
+        <h3>Collections and item keys</h3>
+      </div>
+      <p class="muted small">One collection per search query. Create or reuse them in the selected group, then match each DOI to its Zotero item key.</p>
+      <div class="field-grid two-col">
+        <div>
+          <label class="field-label" for="zoteroDelay">Delay between requests</label>
+          <div class="input-suffix"><input id="zoteroDelay" type="number" min="500" step="500" value="1000"><span>ms</span></div>
+        </div>
+      </div>
+      <div class="button-row">
+        <button id="zoteroEnsureCollections" class="button button-secondary zotero-action" type="button">Create / find collections</button>
+        <button id="zoteroCheckDois" class="button button-secondary zotero-action" type="button">Check DOIs in library</button>
+      </div>
+      <button id="zoteroFetchKeys" class="button button-primary button-full zotero-action" type="button">Fetch Zotero item keys</button>
+
+      <div class="stats-grid">
+        <div class="stat-card"><span>Writable groups</span><strong id="countZoteroLibraries">—</strong></div>
+        <div class="stat-card"><span>Collections</span><strong id="countZoteroCollections">—</strong></div>
+        <div class="stat-card"><span>Item keys</span><strong id="countZoteroItems">—</strong></div>
+        <div class="stat-card"><span>DOIs in scope</span><strong id="countRunDois">—</strong></div>
+      </div>
+
+      <div class="progress-card">
+        <div class="progress-topline"><span id="zoteroStatus">Zotero idle.</span><strong id="zoteroProgressText">0 / 0</strong></div>
+        <progress id="zoteroProgress" value="0" max="0"></progress>
+        <div id="zoteroDetail" class="muted small">Save a key, pick a writable group and a search run, then check DOIs or fetch item keys.</div>
+      </div>
+      <div class="button-row">
+        <button id="stopZoteroTask" class="button button-danger" type="button" disabled>Stop</button>
+      </div>
+
+      <div class="subsection-heading separated">
+        <h3>Last Zotero run</h3>
+      </div>
+      <div id="zoteroRunSummary" class="recent-runs"><p class="muted small">No Zotero run summary yet.</p></div>
+
+      <div class="subsection-heading separated">
+        <h3>Stored collections</h3>
+      </div>
+      <div id="zoteroCollectionList" class="recent-runs"><p class="muted small">No Zotero collection stored yet.</p></div>
+    </section>
+
     <section id="tab-database" class="tab-panel">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">04 / BACK-UP</p>
+          <p class="eyebrow">05 / BACK-UP</p>
           <h2>Database & backup</h2>
         </div>
         <span class="step-tag">IndexedDB</span>
