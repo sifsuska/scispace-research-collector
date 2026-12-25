@@ -16,7 +16,7 @@ A Chrome Manifest V3 extension that opens a side panel only on `https://scispace
 - Original vector-search response saved in `vectorPages` for future reprocessing.
 - Search-run metadata and page-to-paper relationships; a page snapshot is replaced when it is re-fetched.
 - All 22 generic columns, selectable individually or together.
-- Per-paper column retrieval by default: one request carries all selected column keys for one paper (`keys: [...]`, `unique_ids: [paperId]`). If SciSpace rejects that payload, the collector falls back to one column per request for the rest of the run.
+- Per-paper column retrieval by default: the collector walks paper by paper and sends one `/columns/data` request per column with `key` as a single string (`{"key":"insights","unique_ids":[paperId],…}`). SciSpace rejects array-valued or multi-key payloads with 404, so the extension never sends one.
 - Legacy per-column retrieval remains available: one column key for a batch of papers through `/bulk-data`.
 - Optional skipping of column cells that are already stored.
 - Missing IDs, including IDs listed in `not_found`, retried through the individual `/columns/data` endpoint.
@@ -56,18 +56,18 @@ To re-run a different stored query, open **Database**, then click **Re-run searc
 - Choose the search run whose papers should be queried. Its query fills the read-only **Search term (from the selected run)** field, which becomes the request's `search_term`.
 - Check the columns to retrieve.
 - Choose a request strategy:
-  - **Per paper — columns batched per row** (default): one `/columns/data` request carries every selected column for one paper, e.g. `{"keys":["insights","tldr",…],"unique_ids":["<paper unique_id>"],…}`. This lets SciSpace reuse one paper's context for all of its columns instead of loading many papers for one column.
+  - **Per paper — one column per request** (default): the collector walks paper by paper and sends one `/columns/data` request per column, e.g. `{"key":"insights","unique_ids":["<paper unique_id>"],…}`. Ordering requests by paper lets SciSpace reuse one paper's context across its columns.
   - **Per column — bulk across papers**: the previous behaviour, using `/bulk-data` with one column key and a batch of paper IDs.
 - Leave **Skip cells already saved** checked to avoid re-fetching stored values.
 
-If SciSpace rejects the multi-column payload, the collector tries the equivalent `key: [...]` spelling on the same paper, and if that is rejected too it finishes the run with single-column requests. Either way the status line reports which fallback was used. Column results are keyed by paper and column only; the search term is stored as request context (`request_search_term`). Any ID absent from a bulk result, including IDs in `not_found`, is retried individually. All requests are sequential and separated by the configured delay.
+`key` is always a single column-name string on every request; array or multi-key payloads are never sent because SciSpace answers them with 404 `{"message":"Something went wrong"}`. Column results are keyed by paper and column only; the search term is stored as request context (`request_search_term`). Any ID absent from a bulk result, including IDs in `not_found`, is retried individually. All requests are sequential and separated by the configured delay.
 
 ### 3. Backfill the core columns queue
 
 The **Core columns queue** (at the bottom of the **22 Columns** tab) keeps the first four generic columns complete for every saved search run: Insights (`insights`), TL;DR (`tldr`), Conclusions (`conclusions`) and Results (`results`).
 
 - Click **Scan runs & queue missing**. For each `searchRuns` record, its query is looked up in the `request_search_term` index on `columnData`. A run is queued when any of its papers has no stored cell for one or more of the four core keys; the list shows each queued run with its missing cell count.
-- Click **Run queue**. Missing cells are requested in batches of up to four keys per paper, with single-column fallback if the multi-column payload is rejected.
+- Click **Run queue**. Missing cells are requested one column per request (`key` is a single string), paper by paper.
 - On a busy response (HTTP 429, any 5xx, timeout, or no response) the queue shows a waiting message, waits 1 minute, and retries the same request. Press **Stop** to cancel during the wait.
 - On 401, 403 or any other 4xx response the queue terminates immediately: the interrupted run returns to pending, the status line names the HTTP code, and remaining entries stay queued so the queue can be resumed after the SciSpace session is fixed.
 - Completed cells are saved to `columnData` with the run's query as `request_search_term`, so a re-scan only queues what is still missing.

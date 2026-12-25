@@ -41,14 +41,10 @@
 
   const VECTOR_PAGES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
   const CORE_COLUMN_KEYS = ["insights", "tldr", "conclusions", "results"];
-  const CORE_BATCH_SHAPES = ["keys", "key"];
   const CORE_BUSY_WAIT_MS = 60000;
 
   let coreQueue = [];
   let coreQueueRunning = false;
-  let coreBatchShapeIndex = 0;
-  let coreBatchSupported = null;
-  let coreEmptyBatchRuns = 0;
   let coreRequestCount = 0;
   let insightRunning = false;
 
@@ -124,6 +120,12 @@
   }
 
   async function callSciSpaceApi(endpoint, payload) {
+    // SciSpace accepts `key` only as a single column-name string. An array
+    // (or any non-string value) gets a 404 {"message":"Something went wrong"}.
+    if (payload && Object.prototype.hasOwnProperty.call(payload, "key") &&
+      (typeof payload.key !== "string" || !payload.key)) {
+      throw new Error(`Refusing to send a non-string column key to ${endpoint}.`);
+    }
     const tab = await getActiveSciSpaceTab();
     const requestId = crypto.randomUUID();
     activeApiRequest = { tabId: tab.id, requestId };
@@ -203,7 +205,7 @@
     const perPaper = $("#columnStrategy").value !== "per-column";
     $("#batchSize").disabled = perPaper;
     $("#columnStrategyHint").textContent = perPaper
-      ? "One request per paper asks for all selected columns together; if SciSpace rejects the batched payload the collector falls back to one column per request."
+      ? "Requests walk paper by paper; every request asks for exactly one column with a single string key."
       : "Bulk requests send one column for up to N papers (the previous behaviour).";
   }
 
@@ -553,9 +555,9 @@
       : runColumnFetchPerPaper({ run, uniqueIds, columns, searchTerm, delayMs, skipStored });
   }
 
-  // Paper-major strategy: every paper is the "row" and all selected columns are
-  // requested for that row. SciSpace can reuse one paper's context for all its
-  // columns instead of loading many papers for one column.
+  // Paper-major strategy: every paper is the "row" and its selected columns are
+  // requested one at a time for that row. SciSpace can reuse one paper's
+  // context across its columns instead of loading many papers for one column.
   async function runColumnFetchPerPaper({ run, uniqueIds, columns, searchTerm, delayMs, skipStored }) {
     const storedIds = skipStored ? new Set(await SciSpaceDB.getStoredColumnCellIds()) : new Set();
     const keys = columns.map(column => column.key);
@@ -576,18 +578,10 @@
     setTaskRunning(true);
 
     let requestCount = 0;
-    let batchRequests = 0;
     let singleRequests = 0;
     let savedCells = 0;
     let unresolved = 0;
     let consecutiveErrors = 0;
-    let emptyBatchRuns = 0;
-    // SciSpace wraps the single-column key as `key`. A multi-column payload is
-    // not documented, so probe the two plausible spellings once and lock the
-    // first that returns more than one parsed column for the same paper.
-    const batchShapes = ["keys", "key"];
-    let batchShapeIndex = 0;
-    let batchSupported = null;
 
     const progress = () => {
       const resolved = savedCells + unresolved;
@@ -599,7 +593,7 @@
     $("#columnProgress").value = 0;
     $("#columnProgressText").textContent = "0%";
     $("#columnStatus").textContent = `Preparing ${columns.length} columns for ${uniqueIds.length} papers…`;
-    $("#columnDetail").textContent = `Run: ${shortQuery(run.query, 48)} · per-paper batching.`;
+    $("#columnDetail").textContent = `Run: ${shortQuery(run.query, 48)} · per-paper, one key per request.`;
     progress();
 
     async function pacedRequest(payload) {
@@ -623,54 +617,12 @@
         if (!paper.keys.length) continue;
         if (stopRequested) break;
 
-        let remaining = [...paper.keys];
+        const remaining = [...paper.keys];
         $("#columnStatus").textContent = `Paper ${paperIndex} of ${uniqueIds.length}`;
         $("#columnDetail").textContent = `${remaining.length} column${remaining.length === 1 ? "" : "s"} to fetch for ${paper.uid}.`;
 
-        if (remaining.length >= 2 && batchSupported !== false) {
-          for (let candidate = batchShapeIndex; candidate < batchShapes.length; candidate += 1) {
-            const field = batchShapes[batchShapeIndex];
-            batchRequests += 1;
-            let response = null;
-            try {
-              response = await pacedRequest({ [field]: remaining, unique_ids: [paper.uid], ...columnRequestBase(searchTerm) });
-              consecutiveErrors = 0;
-            } catch (error) {
-              if (stopRequested || /cancelled/i.test(error.message)) break outer;
-              consecutiveErrors += 1;
-              // A 4xx means this endpoint rejects the multi-column payload:
-              // probe the other spelling once, then settle on single requests.
-              if (!/HTTP 4\d\d/.test(error.message)) break;
-              batchShapeIndex += 1;
-              if (batchShapeIndex >= batchShapes.length) batchSupported = false;
-              continue;
-            }
-
-            const cells = SciSpaceDB.extractColumnCells(response, paper.uid, remaining);
-            if (cells.size >= 2) batchSupported = true;
-            if (cells.size) {
-              emptyBatchRuns = 0;
-              await saveCells(paper.uid, cells);
-              remaining = remaining.filter(key => !cells.has(key));
-              break;
-            }
-
-            // A 2xx with nothing parseable is either an unsupported shape or
-            // an empty paper. Try the other shape once; give up after a few.
-            emptyBatchRuns += 1;
-            if (emptyBatchRuns >= 3) {
-              batchSupported = false;
-              break;
-            }
-            if (batchShapeIndex < batchShapes.length - 1) {
-              batchShapeIndex += 1;
-              continue;
-            }
-            break;
-          }
-          progress();
-        }
-
+        // `key` is always one single column-name string per request: SciSpace
+        // answers array/multi-key payloads with 404 and "Something went wrong".
         for (const key of remaining) {
           if (stopRequested) break outer;
           singleRequests += 1;
@@ -693,18 +645,17 @@
         }
       }
 
-      const batchNote = batchSupported === false ? " · multi-column payload rejected; used single-column requests" : "";
       const skippedNote = skippedCells ? ` · ${skippedCells} already stored` : "";
 
       if (stopRequested) {
         $("#columnStatus").textContent = "Column retrieval stopped by user.";
-        $("#columnDetail").textContent = `${savedCells} of ${totalCells} cells saved · ${batchRequests} batched + ${singleRequests} single requests${skippedNote}.`;
+        $("#columnDetail").textContent = `${savedCells} of ${totalCells} cells saved · ${singleRequests} requests${skippedNote}.`;
         showToast("Column retrieval stopped. Completed cells have been saved.");
       } else {
         $("#columnStatus").textContent = "Column retrieval completed.";
         $("#columnProgress").value = 100;
         $("#columnProgressText").textContent = "100%";
-        $("#columnDetail").textContent = `${savedCells} of ${totalCells} cells saved · ${unresolved} unresolved · ${batchRequests} batched + ${singleRequests} single requests${skippedNote}${batchNote}.`;
+        $("#columnDetail").textContent = `${savedCells} of ${totalCells} cells saved · ${unresolved} unresolved · ${singleRequests} requests${skippedNote}.`;
         showToast(`Column retrieval complete: ${savedCells} cells saved, ${unresolved} unresolved.`);
       }
     } catch (error) {
@@ -1049,39 +1000,7 @@
           if (!paper.keys.length) continue;
           $("#queueDetail").textContent = `${paper.uid} · ${paper.keys.length} column(s) missing`;
 
-          if (paper.keys.length >= 2 && coreBatchSupported !== false) {
-            const field = CORE_BATCH_SHAPES[coreBatchShapeIndex];
-            try {
-              const response = await coreColumnRequest(
-                { [field]: [...paper.keys], unique_ids: [paper.uid], ...columnRequestBase(entry.searchTerm) },
-                delayMs
-              );
-              const cells = SciSpaceDB.extractColumnCells(response, paper.uid, paper.keys);
-              if (cells.size >= 2) {
-                coreBatchSupported = true;
-                coreEmptyBatchRuns = 0;
-              } else if (cells.size === 0) {
-                coreEmptyBatchRuns += 1;
-                if (coreEmptyBatchRuns >= 3) coreBatchSupported = false;
-                else if (coreBatchShapeIndex < CORE_BATCH_SHAPES.length - 1) coreBatchShapeIndex += 1;
-              }
-              if (cells.size) {
-                resolvedCells += await saveCoreCells(entry, paper, cells);
-                progress();
-              }
-            } catch (error) {
-              if (error instanceof QueueStopError) throw error;
-              const status = Number.isInteger(error.status) ? error.status : null;
-              // 400/422 means this endpoint rejects the multi-column payload.
-              if (status === 400 || status === 422) {
-                coreBatchShapeIndex += 1;
-                if (coreBatchShapeIndex >= CORE_BATCH_SHAPES.length) coreBatchSupported = false;
-              } else {
-                throw error;
-              }
-            }
-          }
-
+          // One column per request: `key` must be a single column-name string.
           for (const key of [...paper.keys]) {
             if (stopRequested) throw new QueueStopError();
             const response = await coreColumnRequest(
