@@ -17,10 +17,10 @@
   </header>
 
   <nav class="tabs" aria-label="Collector sections">
-    <button class="tab-button active" data-tab="collect" type="button">Collect</button>
-    <button class="tab-button" data-tab="insights" type="button">Global Insight</button>
-    <button class="tab-button" data-tab="columns" type="button">AI Columns</button>
-    <button class="tab-button" data-tab="zotero" type="button">Zotero</button>
+    <img src="scispace.svg"><button class="tab-button active" data-tab="collect" type="button">Collect</button>
+    <img src="scispace.svg"><button class="tab-button" data-tab="insights" type="button">Global Insight</button>
+    <img src="scispace.svg"><button class="tab-button" data-tab="columns" type="button">AI Columns</button>
+    <img src="zotero.png"><button class="tab-button" data-tab="zotero" type="button">Zotero</button>
     <button class="tab-button" data-tab="database" type="button">Database</button>
   </nav>
 
@@ -73,15 +73,23 @@
           <p class="eyebrow">02 / GLOBAL INSIGHT</p>
           <h2>Global insight per question</h2>
         </div>
-        <span class="step-tag">Top 5 papers</span>
+        <span class="step-tag">Up to 4 blocks</span>
       </div>
       <div class="notice notice-info compact-notice">
-        SciSpace's global insight summarises the first five papers of a search run. Only the returned <code>global_insight</code> text and the citation map (footnote number to paper) from <code>context_map</code> are stored; no other response fields are kept and citations are never inferred.
+        SciSpace's global insight summarises five papers at a time. Pick one of the four blocks from the first 20 papers of a run (1–5, 6–10, 11–15, 16–20) and fetch it separately. Only the returned <code>global_insight</code> text and the citation map (footnote number to paper) from <code>context_map</code> are stored; no other response fields are kept and citations are never inferred.
       </div>
 
       <label class="field-label" for="insightRunSelect">Search run</label>
       <select id="insightRunSelect" disabled>
         <option value="">No search run yet — collect a query first</option>
+      </select>
+
+      <label class="field-label" for="insightBlockSelect">Paper block (first 20 papers)</label>
+      <select id="insightBlockSelect">
+        <option value="0">Papers 1–5</option>
+        <option value="5">Papers 6–10</option>
+        <option value="10">Papers 11–15</option>
+        <option value="15">Papers 16–20</option>
       </select>
 
       <label class="field-label" for="insightQuery">Query (from the selected run)</label>
@@ -95,8 +103,9 @@
       </div>
 
       <div class="button-row">
-        <button id="fetchInsight" class="button button-primary" type="button">Fetch global insight</button>
-        <button id="fetchMissingInsights" class="button button-secondary" type="button">Fetch all missing runs</button>
+        <button id="fetchInsight" class="button button-primary" type="button">Fetch selected block</button>
+        <button id="fetchInsightBlocks" class="button button-secondary" type="button">Fetch all four blocks</button>
+        <button id="fetchMissingInsights" class="button button-secondary" type="button" title="Fetch every missing paper block for every saved run">Fetch all missing (all queries)</button>
       </div>
 
       <div class="progress-card">
@@ -106,7 +115,7 @@
       </div>
 
       <div class="subsection-heading separated">
-        <h3>Stored global insights</h3>
+        <h3>Stored global insights for the selected run</h3>
         <button id="refreshInsights" class="text-button" type="button">Refresh</button>
       </div>
       <div id="insightList" class="insight-list"><p class="muted small">No global insight stored yet.</p></div>
@@ -205,7 +214,7 @@
       <div class="section-heading">
         <div>
           <p class="eyebrow">04 / ZOTERO</p>
-          <h2>Zotero group library</h2>
+          <h2>Zotero library</h2>
         </div>
         <span class="step-tag">DOI matching</span>
       </div>
@@ -214,7 +223,7 @@
       </div>
 
       <label class="field-label" for="zoteroApiKey">Zotero API key</label>
-      <input id="zoteroApiKey" type="password" autocomplete="off" placeholder="Paste a Zotero API key with group library write access">
+      <input id="zoteroApiKey" type="password" autocomplete="off" placeholder="Paste a Zotero API key with library write access">
       <div class="button-row">
         <button id="saveZoteroKey" class="button button-primary zotero-action" type="button">Save key</button>
         <button id="clearZoteroKey" class="button button-secondary zotero-action" type="button" disabled>Forget key</button>
@@ -222,14 +231,14 @@
       <p id="zoteroKeyStatus" class="muted small">No Zotero API key saved yet.</p>
 
       <div class="subsection-heading separated">
-        <h3>Writable groups</h3>
+        <h3>Writable libraries</h3>
       </div>
-      <p class="muted small">Checks <code>/keys/current</code> permissions, the group editing rule and your role, then stores every group you can write to.</p>
+      <p class="muted small">Checks <code>/keys/current</code> permissions (including your personal library when writable) and the group editing rule, then stores every library you can write to with its sync version and timestamp.</p>
       <button id="findZoteroGroups" class="button button-secondary button-full zotero-action" type="button">Find writable groups</button>
 
-      <label class="field-label" for="zoteroLibrarySelect">Destination group library</label>
+      <label class="field-label" for="zoteroLibrarySelect">Destination library</label>
       <select id="zoteroLibrarySelect" disabled>
-        <option value="">No writable group stored — find groups first</option>
+        <option value="">No writable library stored — find libraries first</option>
       </select>
       <p id="zoteroLibraryDetail" class="muted small"></p>
 
@@ -252,7 +261,7 @@
       <div class="subsection-heading separated">
         <h3>Collections and item keys</h3>
       </div>
-      <p class="muted small">One collection per search query. Create or reuse them in the selected group, then match each DOI to its Zotero item key.</p>
+      <p class="muted small">One collection per search query. Create or reuse them in the selected library, then match each DOI to its Zotero item key.</p>
       <div class="field-grid two-col">
         <div>
           <label class="field-label" for="zoteroDelay">Delay between requests</label>
@@ -265,8 +274,14 @@
       </div>
       <button id="zoteroFetchKeys" class="button button-primary button-full zotero-action" type="button">Fetch Zotero item keys</button>
 
+      <div class="subsection-heading separated">
+        <h3>Save papers into Zotero</h3>
+      </div>
+      <p class="muted small">For the selected run(s) above: one collection per search query, one Zotero item per paper, never a duplicate. Reuses stored keys or existing library items, adds them with <code>POST /collections/{key}/items</code>, creates missing items in batches of up to 50, and stores every item key in <code>zoteroItems</code>.</p>
+      <button id="zoteroSavePapers" class="button button-primary button-full zotero-action" type="button">Save papers into Zotero collections</button>
+
       <div class="stats-grid">
-        <div class="stat-card"><span>Writable groups</span><strong id="countZoteroLibraries">—</strong></div>
+        <div class="stat-card"><span>Writable libraries</span><strong id="countZoteroLibraries">—</strong></div>
         <div class="stat-card"><span>Collections</span><strong id="countZoteroCollections">—</strong></div>
         <div class="stat-card"><span>Item keys</span><strong id="countZoteroItems">—</strong></div>
         <div class="stat-card"><span>DOIs in scope</span><strong id="countRunDois">—</strong></div>
@@ -275,11 +290,53 @@
       <div class="progress-card">
         <div class="progress-topline"><span id="zoteroStatus">Zotero idle.</span><strong id="zoteroProgressText">0 / 0</strong></div>
         <progress id="zoteroProgress" value="0" max="0"></progress>
-        <div id="zoteroDetail" class="muted small">Save a key, pick a writable group and a search run, then check DOIs or fetch item keys.</div>
+        <div id="zoteroDetail" class="muted small">Save a key, pick a writable library and a search run, then check DOIs, fetch item keys or save papers.</div>
       </div>
       <div class="button-row">
         <button id="stopZoteroTask" class="button button-danger" type="button" disabled>Stop</button>
       </div>
+
+      <div class="subsection-heading separated">
+        <h3>Global insight → Zotero note</h3>
+      </div>
+      <p class="muted small">Pick exactly five papers from the first 20 of a run (four groups of five). SciSpace global insight is stored in <code>globalInsightBatches</code>, then one standalone Zotero note is created or updated and linked to each selected paper through <code>dc:relation</code>.</p>
+      <label class="field-label" for="noteRunSelect">Search run for the insight</label>
+      <select id="noteRunSelect" disabled>
+        <option value="">No search run with papers yet — collect a query first</option>
+      </select>
+      <div class="subsection-heading">
+        <span class="field-label">Pick five papers (first 20 shown)</span>
+        <span id="noteSelectedCount" class="muted small">0 / 5 selected</span>
+      </div>
+      <div class="button-row note-pick-row">
+        <button id="notePick1" class="button button-secondary zotero-action note-pick" type="button" data-note-start="0">1–5</button>
+        <button id="notePick2" class="button button-secondary zotero-action note-pick" type="button" data-note-start="5">6–10</button>
+        <button id="notePick3" class="button button-secondary zotero-action note-pick" type="button" data-note-start="10">11–15</button>
+        <button id="notePick4" class="button button-secondary zotero-action note-pick" type="button" data-note-start="15">16–20</button>
+      </div>
+      <div id="notePaperList" class="recent-runs note-paper-list"><p class="muted small">Select a search run to list its first 20 papers.</p></div>
+      <div class="field-grid two-col">
+        <div>
+          <label class="field-label" for="noteInsightDelay">SciSpace delay</label>
+          <div class="input-suffix"><input id="noteInsightDelay" type="number" min="500" step="500" value="500"><span>ms</span></div>
+        </div>
+        <div>
+          <label class="field-label">Zotero note</label>
+          <label class="checkbox-line"><input id="noteLinkZotero" type="checkbox" checked><span>Create note and link papers</span></label>
+        </div>
+      </div>
+      <button id="fetchNoteInsight" class="button button-primary button-full zotero-action" type="button">Global insight → Zotero note</button>
+      <p class="small muted footnote">Zotero writes are spaced at least 2.5 seconds apart. Save papers into the collection first so every selected paper already has a Zotero item key.</p>
+      <div class="subsection-heading separated">
+        <h3>Stored insight notes</h3>
+      </div>
+      <label class="field-label" for="noteFilterRun">Filter stored insight notes by query</label>
+      <select id="noteFilterRun">
+        <option value="">All queries</option>
+      </select>
+      <button id="syncAllInsightNotes" class="button button-secondary button-full zotero-action" type="button">Sync all stored insights → Zotero notes</button>
+      <p class="small muted footnote">Uses every stored five-paper insight block from <code>globalInsightBatches</code> and the legacy <code>globalInsights</code> store, for the selected library. A note is updated when its key is stored or its marker is already in the library; otherwise one is created. Each note title carries the insight date and time, so blocks of the same query stay distinguishable.</p>
+      <div id="noteInsightList" class="recent-runs"><p class="muted small">No global insight batch stored yet.</p></div>
 
       <div class="subsection-heading separated">
         <h3>Last Zotero run</h3>

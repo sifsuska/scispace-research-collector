@@ -2,7 +2,7 @@
   "use strict";
 
   const DB_NAME = "SciSpaceResearchCollector";
-  const DB_VERSION = 5;
+  const DB_VERSION = 9;
   const QUERY_KEY_PREFIX = "q_";
   const STORE_NAMES = [
     "papers",
@@ -15,6 +15,8 @@
     "zoteroLibraries",
     "zoteroCollections",
     "zoteroItems",
+    "zoteroIndex",
+    "globalInsightBatches",
     "meta"
   ];
 
@@ -472,6 +474,12 @@
           store.createIndex("run_id", "run_id", { unique: false });
           store.createIndex("library_id", "library_id", { unique: false });
           store.createIndex("collection_key", "collection_key", { unique: false });
+          store.createIndex("fetched_at", "fetched_at", { unique: false });
+        } else {
+          const store = transaction.objectStore("zoteroCollections");
+          if (!store.indexNames.contains("fetched_at")) {
+            store.createIndex("fetched_at", "fetched_at", { unique: false });
+          }
         }
 
         if (!db.objectStoreNames.contains("zoteroItems")) {
@@ -480,6 +488,18 @@
           store.createIndex("doi", "doi", { unique: false });
           store.createIndex("library_id", "library_id", { unique: false });
           store.createIndex("key", "key", { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains("zoteroIndex")) {
+          const store = db.createObjectStore("zoteroIndex", { keyPath: "id" });
+          store.createIndex("library_id", "library_id", { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains("globalInsightBatches")) {
+          const store = db.createObjectStore("globalInsightBatches", { keyPath: "id" });
+          store.createIndex("run_id", "run_id", { unique: false });
+          store.createIndex("fetched_at", "fetched_at", { unique: false });
+          store.createIndex("note_key", "note_key", { unique: false });
         }
 
         if (oldVersion > 0 && oldVersion < 3) {
@@ -817,6 +837,40 @@
     return row || null;
   }
 
+  // Deterministic key for one picked group of up to five papers in a run.
+  function globalInsightBatchId(runId, uniqueIds) {
+    const ids = Array.isArray(uniqueIds) ? uniqueIds.map(String) : [];
+    return JSON.stringify([String(runId), ids]);
+  }
+
+  async function saveGlobalInsightBatch(record) {
+    if (!record?.id || !record?.run_id) {
+      throw new Error("A global insight batch needs id and run_id.");
+    }
+    const db = await openDB();
+    const tx = db.transaction("globalInsightBatches", "readwrite");
+    const done = transactionToPromise(tx);
+    tx.objectStore("globalInsightBatches").put(record);
+    await done;
+    return record;
+  }
+
+  async function getGlobalInsightBatch(id) {
+    if (!id) return null;
+    const db = await openDB();
+    const tx = db.transaction("globalInsightBatches", "readonly");
+    const done = transactionToPromise(tx);
+    const row = await requestToPromise(tx.objectStore("globalInsightBatches").get(id));
+    await done;
+    return row || null;
+  }
+
+  async function getGlobalInsightBatches() {
+    const rows = await getAllFromStore("globalInsightBatches");
+    rows.sort((a, b) => String(b.fetched_at || "").localeCompare(String(a.fetched_at || "")));
+    return rows;
+  }
+
   async function getPapersByIds(uniqueIds) {
     const ids = Array.isArray(uniqueIds) ? uniqueIds.filter(Boolean) : [];
     if (!ids.length) return [];
@@ -850,6 +904,10 @@
 
   function zoteroItemId(libraryId, uniqueId) {
     return JSON.stringify([String(libraryId), String(uniqueId)]);
+  }
+
+  function zoteroIndexId(libraryId, itemKey) {
+    return JSON.stringify([String(libraryId), String(itemKey)]);
   }
 
   async function getMetaValue(key) {
@@ -989,6 +1047,81 @@
     return saved;
   }
 
+  // Full mirror of the Zotero top-level items seen during the last sync, so
+  // DOI/title lookups do not need to re-download the whole library. The
+  // library row stores the `Last-Modified-Version` used by `since=`.
+  async function getZoteroIndexByLibrary(libraryId) {
+    const rows = await getAllFromStore("zoteroIndex");
+    return rows.filter(row => String(row.library_id) === String(libraryId));
+  }
+
+  async function saveZoteroIndexRows(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) return 0;
+    const db = await openDB();
+    const tx = db.transaction("zoteroIndex", "readwrite");
+    const done = transactionToPromise(tx);
+    const store = tx.objectStore("zoteroIndex");
+    let saved = 0;
+    for (const row of list) {
+      if (!row?.library_id || !row?.key) continue;
+      store.put({
+        ...row,
+        library_id: String(row.library_id),
+        id: zoteroIndexId(row.library_id, row.key)
+      });
+      saved += 1;
+    }
+    await done;
+    return saved;
+  }
+
+  async function replaceZoteroIndexForLibrary(libraryId, rows) {
+    const existing = await getZoteroIndexByLibrary(libraryId);
+    const list = Array.isArray(rows) ? rows.filter(row => row?.key) : [];
+    const db = await openDB();
+    const tx = db.transaction("zoteroIndex", "readwrite");
+    const done = transactionToPromise(tx);
+    const store = tx.objectStore("zoteroIndex");
+    existing.forEach(row => store.delete(row.id));
+    for (const row of list) {
+      store.put({
+        ...row,
+        library_id: String(libraryId),
+        id: zoteroIndexId(libraryId, row.key)
+      });
+    }
+    await done;
+    return list.length;
+  }
+
+  async function deleteZoteroIndexKeys(libraryId, keys) {
+    const list = Array.isArray(keys) ? keys.filter(Boolean) : [];
+    if (!list.length) return 0;
+    const db = await openDB();
+    const tx = db.transaction("zoteroIndex", "readwrite");
+    const done = transactionToPromise(tx);
+    const store = tx.objectStore("zoteroIndex");
+    list.forEach(key => store.delete(zoteroIndexId(libraryId, key)));
+    await done;
+    return list.length;
+  }
+
+  async function deleteZoteroItemsByKeys(libraryId, keys) {
+    const listed = new Set((Array.isArray(keys) ? keys : []).filter(Boolean).map(String));
+    if (!listed.size) return 0;
+    const rows = await getZoteroItemsByLibrary(libraryId);
+    const remove = rows.filter(row => listed.has(String(row.key)));
+    if (!remove.length) return 0;
+    const db = await openDB();
+    const tx = db.transaction("zoteroItems", "readwrite");
+    const done = transactionToPromise(tx);
+    const store = tx.objectStore("zoteroItems");
+    remove.forEach(row => store.delete(row.id));
+    await done;
+    return remove.length;
+  }
+
   // ---------------------------------------------------------------------------
   // Generic store helpers
   // ---------------------------------------------------------------------------
@@ -1027,7 +1160,7 @@
     stores.meta = (Array.isArray(stores.meta) ? stores.meta : []).filter(row => row?.key !== "zotero_api_key");
     return {
       format: "scispace-research-collector-backup",
-      format_version: 5,
+      format_version: 6,
       exported_at: new Date().toISOString(),
       database_name: DB_NAME,
       stores
@@ -1109,15 +1242,21 @@
       if (row?.run_id) tx.objectStore("globalInsights").put(row);
     }
 
-    for (const name of ["zoteroLibraries", "zoteroCollections", "zoteroItems"]) {
+    for (const name of ["zoteroLibraries", "zoteroCollections", "zoteroItems", "zoteroIndex"]) {
       const rows = Array.isArray(incoming[name]) ? incoming[name] : [];
       const store = tx.objectStore(name);
       for (const row of rows) {
         if (!row?.id) continue;
         if (name === "zoteroCollections" && !row.collection_key) continue;
         if (name === "zoteroItems" && (!row.key || !row.unique_id)) continue;
+        if (name === "zoteroIndex" && !row.key) continue;
         store.put(row);
       }
+    }
+
+    for (const row of (Array.isArray(incoming.globalInsightBatches) ? incoming.globalInsightBatches : [])) {
+      if (!row?.id || !row?.run_id) continue;
+      tx.objectStore("globalInsightBatches").put(row);
     }
 
     for (const row of (Array.isArray(incoming.meta) ? incoming.meta : [])) {
@@ -1164,10 +1303,15 @@
     buildGlobalInsightRecord,
     saveGlobalInsight,
     getGlobalInsight,
+    globalInsightBatchId,
+    saveGlobalInsightBatch,
+    getGlobalInsightBatch,
+    getGlobalInsightBatches,
     getPapersByIds,
     normalizeZoteroDoi,
     zoteroCollectionId,
     zoteroItemId,
+    zoteroIndexId,
     getMetaValue,
     setMetaValue,
     getZoteroApiKey,
@@ -1183,6 +1327,11 @@
     getZoteroItems,
     getZoteroItemsByLibrary,
     saveZoteroItems,
+    getZoteroIndexByLibrary,
+    saveZoteroIndexRows,
+    replaceZoteroIndexForLibrary,
+    deleteZoteroIndexKeys,
+    deleteZoteroItemsByKeys,
     getAllFromStore,
     getLatestRun,
     getCounts,
